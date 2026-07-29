@@ -8,6 +8,8 @@ use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
+mod rag;
+
 const STORYBOARD_TIMEOUT: Duration = Duration::from_secs(180);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
@@ -50,8 +52,14 @@ struct StoryboardInput {
     source_text: String,
     source_type: String,
     panel_count: usize,
+    #[serde(default = "default_panel_count_mode")]
+    panel_count_mode: String,
     art_style: String,
     aspect_ratio: String,
+}
+
+fn default_panel_count_mode() -> String {
+    "fixed".into()
 }
 
 impl StoryboardInput {
@@ -62,8 +70,11 @@ impl StoryboardInput {
         if self.source_text.chars().count() > 120_000 {
             return Err("MVP 单次最多处理 12 万字，请先拆分章节".into());
         }
-        if !(3..=16).contains(&self.panel_count) {
-            return Err("分镜数量需要在 3 到 16 之间".into());
+        if !matches!(self.panel_count_mode.as_str(), "fixed" | "auto") {
+            return Err("不支持的分镜数量模式".into());
+        }
+        if self.panel_count_mode == "fixed" && !(3..=64).contains(&self.panel_count) {
+            return Err("固定分镜数量需要在 3 到 64 之间".into());
         }
         if !matches!(self.source_type.as_str(), "plot" | "novel") {
             return Err("不支持的内容类型".into());
@@ -75,6 +86,25 @@ impl StoryboardInput {
             return Err("不支持的画面比例".into());
         }
         Ok(())
+    }
+
+    fn automatic_panel_range(&self) -> (usize, usize) {
+        if self.source_type == "plot" {
+            return (6, 24);
+        }
+        match self.source_text.chars().count() {
+            0..=1_499 => (8, 20),
+            1_500..=3_999 => (16, 36),
+            _ => (24, 48),
+        }
+    }
+
+    fn panel_limit(&self) -> usize {
+        if self.panel_count_mode == "auto" {
+            self.automatic_panel_range().1
+        } else {
+            self.panel_count
+        }
     }
 }
 
@@ -137,10 +167,23 @@ struct Character {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct Scene {
+    id: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    reference_images: Vec<CharacterReferenceImage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StoryboardPanel {
     id: String,
     order: usize,
     scene: String,
+    #[serde(default)]
+    scene_id: String,
     shot_type: String,
     visual: String,
     narration: String,
@@ -158,7 +201,11 @@ struct Storyboard {
     title: String,
     logline: String,
     characters: Vec<Character>,
+    #[serde(default)]
+    scenes: Vec<Scene>,
     panels: Vec<StoryboardPanel>,
+    #[serde(default)]
+    comic_layout: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,13 +216,66 @@ struct NovelChapter {
     title: String,
     source_text: String,
     summary: String,
+    #[serde(default)]
+    context: Option<ChapterContext>,
     storyboard: Option<Storyboard>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextEvent {
+    summary: String,
+    #[serde(default)]
+    character_ids: Vec<String>,
+    #[serde(default)]
+    scene_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CharacterState {
+    character_id: String,
+    name: String,
+    state: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SceneState {
+    scene_id: String,
+    name: String,
+    state: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoryThread {
+    id: String,
+    text: String,
+    status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChapterContext {
+    summary: String,
+    #[serde(default)]
+    events: Vec<ContextEvent>,
+    #[serde(default)]
+    character_states: Vec<CharacterState>,
+    #[serde(default)]
+    scene_states: Vec<SceneState>,
+    #[serde(default)]
+    story_threads: Vec<StoryThread>,
+    #[serde(default)]
+    ending_panel_ids: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StoryboardResponse {
     storyboard: Storyboard,
+    context: ChapterContext,
 }
 
 #[derive(Debug, Serialize)]
@@ -275,16 +375,65 @@ fn initialize_database(connection: &Connection) -> Result<(), String> {
                 source_text TEXT NOT NULL,
                 summary TEXT NOT NULL,
                 storyboard_json TEXT,
+                context_json TEXT,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (project_id, id),
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS chapters_project_order_idx
                 ON chapters(project_id, order_index);
-            PRAGMA user_version = 2;
             "#,
         )
-        .map_err(|_| "无法初始化项目数据库".to_string())
+        .map_err(|_| "无法初始化项目数据库".to_string())?;
+    let has_context_column = connection
+        .prepare("PRAGMA table_info(chapters)")
+        .and_then(|mut statement| {
+            let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|_| "无法检查章节数据库结构".to_string())?
+        .iter()
+        .any(|column| column == "context_json");
+    if !has_context_column {
+        connection
+            .execute("ALTER TABLE chapters ADD COLUMN context_json TEXT", [])
+            .map_err(|_| "无法升级章节记忆存储".to_string())?;
+    }
+    connection
+        .execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS context_chunks (
+                id TEXT PRIMARY KEY NOT NULL,
+                project_id TEXT NOT NULL,
+                chapter_id TEXT NOT NULL,
+                chapter_order INTEGER NOT NULL,
+                content_type TEXT NOT NULL,
+                content_text TEXT NOT NULL,
+                character_ids_json TEXT NOT NULL DEFAULT '[]',
+                scene_ids_json TEXT NOT NULL DEFAULT '[]',
+                source_panel_ids_json TEXT NOT NULL DEFAULT '[]',
+                content_hash TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS context_chunks_project_chapter_idx
+                ON context_chunks(project_id, chapter_order, chapter_id);
+            CREATE TABLE IF NOT EXISTS context_embeddings (
+                chunk_id TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                dimensions INTEGER NOT NULL,
+                embedding_blob BLOB NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (chunk_id, provider, model),
+                FOREIGN KEY (chunk_id) REFERENCES context_chunks(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS context_embeddings_model_idx
+                ON context_embeddings(provider, model);
+            PRAGMA user_version = 3;
+            "#,
+        )
+        .map_err(|_| "无法初始化上下文索引".to_string())
 }
 
 fn open_project_database(app: &AppHandle) -> Result<Connection, String> {
@@ -314,7 +463,7 @@ fn validate_project(project: &ProjectDocument) -> Result<(), String> {
     }
     if !matches!(
         project.current_view.as_str(),
-        "source" | "characters" | "storyboard"
+        "source" | "characters" | "storyboard" | "layout"
     ) {
         return Err("项目工作区状态无效".into());
     }
@@ -448,12 +597,16 @@ fn save_project_to_connection(
             ],
         )
         .map_err(|_| "项目保存失败".to_string())?;
-    transaction
-        .execute(
-            "DELETE FROM chapters WHERE project_id = ?1",
-            params![project.id],
-        )
-        .map_err(|_| "旧章节数据清理失败".to_string())?;
+    let existing_chapter_ids = {
+        let mut statement = transaction
+            .prepare("SELECT id FROM chapters WHERE project_id = ?1")
+            .map_err(|_| "无法检查已有章节".to_string())?;
+        let rows = statement
+            .query_map(params![project.id], |row| row.get::<_, String>(0))
+            .map_err(|_| "无法检查已有章节".to_string())?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| "已有章节数据损坏".to_string())?
+    };
     for chapter in &project.chapters {
         let storyboard_json = chapter
             .storyboard
@@ -461,13 +614,27 @@ fn save_project_to_connection(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|_| "章节分镜无法序列化".to_string())?;
+        let context_json = chapter
+            .context
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| "章节记忆无法序列化".to_string())?;
         transaction
             .execute(
                 r#"
                 INSERT INTO chapters (
                     project_id, id, order_index, title, source_text,
-                    summary, storyboard_json, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    summary, storyboard_json, context_json, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(project_id, id) DO UPDATE SET
+                    order_index = excluded.order_index,
+                    title = excluded.title,
+                    source_text = excluded.source_text,
+                    summary = excluded.summary,
+                    storyboard_json = excluded.storyboard_json,
+                    context_json = excluded.context_json,
+                    updated_at = excluded.updated_at
                 "#,
                 params![
                     project.id,
@@ -477,10 +644,33 @@ fn save_project_to_connection(
                     chapter.source_text,
                     chapter.summary,
                     storyboard_json,
+                    context_json,
                     now
                 ],
             )
             .map_err(|_| "章节保存失败".to_string())?;
+    }
+    let active_chapter_ids = project
+        .chapters
+        .iter()
+        .map(|chapter| chapter.id.as_str())
+        .collect::<HashSet<_>>();
+    for chapter_id in existing_chapter_ids
+        .iter()
+        .filter(|chapter_id| !active_chapter_ids.contains(chapter_id.as_str()))
+    {
+        transaction
+            .execute(
+                "DELETE FROM context_chunks WHERE project_id = ?1 AND chapter_id = ?2",
+                params![project.id, chapter_id],
+            )
+            .map_err(|_| "旧章节索引清理失败".to_string())?;
+        transaction
+            .execute(
+                "DELETE FROM chapters WHERE project_id = ?1 AND id = ?2",
+                params![project.id, chapter_id],
+            )
+            .map_err(|_| "旧章节数据清理失败".to_string())?;
     }
     transaction
         .commit()
@@ -526,7 +716,7 @@ fn load_project_from_connection(
         serde_json::from_str(&data_json).map_err(|_| "项目内容已损坏".to_string())?;
     let mut statement = connection
         .prepare(
-            "SELECT id, order_index, title, source_text, summary, storyboard_json FROM chapters WHERE project_id = ?1 ORDER BY order_index, rowid",
+            "SELECT id, order_index, title, source_text, summary, storyboard_json, context_json FROM chapters WHERE project_id = ?1 ORDER BY order_index, rowid",
         )
         .map_err(|_| "章节列表读取失败".to_string())?;
     let rows = statement
@@ -542,12 +732,24 @@ fn load_project_from_connection(
                         Box::new(error),
                     )
                 })?;
+            let context_json: Option<String> = row.get(6)?;
+            let context = context_json
+                .map(|value| serde_json::from_str::<ChapterContext>(&value))
+                .transpose()
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
             Ok(NovelChapter {
                 id: row.get(0)?,
                 order: row.get::<_, i64>(1)?.max(0) as usize,
                 title: row.get(2)?,
                 source_text: row.get(3)?,
                 summary: row.get(4)?,
+                context,
                 storyboard,
             })
         })
@@ -746,9 +948,9 @@ fn normalize_storyboard(value: &Value, input: &StoryboardInput) -> Result<Storyb
         .unwrap_or_default()
         .as_millis();
 
-    let panels = raw_panels
+    let mut panels = raw_panels
         .iter()
-        .take(input.panel_count)
+        .take(input.panel_limit())
         .enumerate()
         .map(|(index, panel)| {
             let visual = {
@@ -807,6 +1009,7 @@ fn normalize_storyboard(value: &Value, input: &StoryboardInput) -> Result<Storyb
                         scene
                     }
                 },
+                scene_id: String::new(),
                 shot_type: {
                     let shot_type = value_string(panel, &["shotType", "shot_type"]);
                     if shot_type.is_empty() {
@@ -825,7 +1028,24 @@ fn normalize_storyboard(value: &Value, input: &StoryboardInput) -> Result<Storyb
                 image_error: String::new(),
             }
         })
-        .collect();
+        .collect::<Vec<_>>();
+
+    let mut scenes = Vec::<Scene>::new();
+    for panel in &mut panels {
+        let scene_id = if let Some(scene) = scenes.iter().find(|scene| scene.name == panel.scene) {
+            scene.id.clone()
+        } else {
+            let id = format!("scene-{timestamp}-{}", scenes.len() + 1);
+            scenes.push(Scene {
+                id: id.clone(),
+                name: panel.scene.clone(),
+                description: String::new(),
+                reference_images: Vec::new(),
+            });
+            id
+        };
+        panel.scene_id = scene_id;
+    }
 
     let title = {
         let title = value_string(value, &["title"]);
@@ -844,18 +1064,99 @@ fn normalize_storyboard(value: &Value, input: &StoryboardInput) -> Result<Storyb
         title,
         logline: value_string(value, &["logline", "summary"]),
         characters,
+        scenes,
         panels,
+        comic_layout: None,
     })
 }
 
-fn storyboard_prompt(input: &StoryboardInput) -> String {
+fn normalize_chapter_context(value: &Value, storyboard: &Storyboard) -> ChapterContext {
+    let raw = value
+        .get("context")
+        .or_else(|| value.get("chapterContext"))
+        .unwrap_or(&Value::Null);
+    let events = raw
+        .get("events")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items.iter().filter_map(|item| {
+                let summary = value_string(item, &["summary", "text"]);
+                (!summary.trim().is_empty()).then(|| ContextEvent {
+                    summary,
+                    character_ids: value_strings(item, &["characterIds", "character_ids"]),
+                    scene_ids: value_strings(item, &["sceneIds", "scene_ids"]),
+                })
+            }).collect()
+        })
+        .unwrap_or_default();
+    let character_states = raw
+        .get("characterStates")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| {
+            let state = value_string(item, &["state", "description"]);
+            (!state.trim().is_empty()).then(|| CharacterState {
+                character_id: value_string(item, &["characterId", "character_id"]),
+                name: value_string(item, &["name"]),
+                state,
+            })
+        }).collect())
+        .unwrap_or_default();
+    let scene_states = raw
+        .get("sceneStates")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|item| {
+            let state = value_string(item, &["state", "description"]);
+            (!state.trim().is_empty()).then(|| SceneState {
+                scene_id: value_string(item, &["sceneId", "scene_id"]),
+                name: value_string(item, &["name"]),
+                state,
+            })
+        }).collect())
+        .unwrap_or_default();
+    let story_threads = raw
+        .get("storyThreads")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().enumerate().filter_map(|(index, item)| {
+            let text = value_string(item, &["text", "description"]);
+            (!text.trim().is_empty()).then(|| StoryThread {
+                id: {
+                    let id = value_string(item, &["id"]);
+                    if id.is_empty() { format!("thread-{}", index + 1) } else { id }
+                },
+                text,
+                status: if value_string(item, &["status"]) == "resolved" { "resolved" } else { "open" }.into(),
+            })
+        }).collect())
+        .unwrap_or_default();
+    ChapterContext {
+        summary: {
+            let summary = value_string(raw, &["summary"]);
+            if summary.is_empty() { storyboard.logline.clone() } else { summary }
+        },
+        events,
+        character_states,
+        scene_states,
+        story_threads,
+        ending_panel_ids: storyboard.panels.iter().rev().take(3).rev().map(|panel| panel.id.clone()).collect(),
+    }
+}
+
+fn storyboard_prompt(input: &StoryboardInput, retrieved_context: Option<&str>) -> String {
     let source_name = if input.source_type == "novel" {
         "小说"
     } else {
         "剧情"
     };
+    let panel_count_instruction = if input.panel_count_mode == "auto" {
+        let (minimum, maximum) = input.automatic_panel_range();
+        format!(
+            "请根据事件密度、对白量、情绪停顿、动作连续性和转场自行决定分镜数量，最终必须在 {minimum} 到 {maximum} 格之间。完整保留关键事件，不要为了减少格数把多个动作硬塞进同一格。"
+        )
+    } else {
+        format!("请改编成恰好 {} 个连续漫画分镜。", input.panel_count)
+    };
     format!(
-        r#"你是一名专业漫画分镜导演。请把用户提供的{source_name}改编成恰好 {panel_count} 个连续漫画分镜。
+        r#"你是一名专业漫画分镜导演。请把用户提供的{source_name}改编为连续漫画分镜。{panel_count_instruction}
 
 要求：
 1. 先提取主要人物，给出可供生图模型重复使用的固定外观描述，包括年龄感、脸型、发型、服装和显著特征，并标记 main 或 supporting。
@@ -864,7 +1165,8 @@ fn storyboard_prompt(input: &StoryboardInput) -> String {
 4. 画风统一为“{art_style}”，画面比例为“{aspect_ratio}”。
 5. 不要让图片模型生成对白框或文字，文字只放在 dialogue 和 narration。
 6. 每格 characterIds 必须列出实际出场角色的 id，没有角色时为空数组。
-7. 只返回 JSON，不要解释。
+7. 同时提取本章记忆，包括事件、角色结束状态、场景结束状态和伏笔；status 只能是 open 或 resolved。
+8. 只返回 JSON，不要解释。
 
 JSON 结构：
 {{
@@ -883,13 +1185,23 @@ JSON 结构：
       "characterIds": ["character-1"],
       "imagePrompt": "完整生图提示词"
     }}
-  ]
+  ],
+  "context": {{
+    "summary": "本章摘要",
+    "events": [{{ "summary": "事件", "characterIds": ["character-1"], "sceneIds": [] }}],
+    "characterStates": [{{ "characterId": "character-1", "name": "姓名", "state": "本章结束时的位置、身体、目标、已知信息和携带物" }}],
+    "sceneStates": [{{ "sceneId": "", "name": "地点", "state": "本章结束时的时间、天气、光线、道具和破坏状态" }}],
+    "storyThreads": [{{ "id": "thread-1", "text": "伏笔内容", "status": "open" }}]
+  }}
 }}
+
+历史上下文（只用于保持连续性；与当前正文冲突时以当前正文为准）：
+{retrieved_context}
 
 项目标题：{title}
 原始内容：
 {source_text}"#,
-        panel_count = input.panel_count,
+        panel_count_instruction = panel_count_instruction,
         art_style = input.art_style,
         aspect_ratio = input.aspect_ratio,
         title = if input.title.trim().is_empty() {
@@ -897,6 +1209,7 @@ JSON 结构：
         } else {
             &input.title
         },
+        retrieved_context = retrieved_context.filter(|value| !value.trim().is_empty()).unwrap_or("无"),
         source_text = input.source_text,
     )
 }
@@ -1042,6 +1355,21 @@ async fn load_reference_image(client: &Client, source: &str) -> Result<Reference
         .map_err(|_| "角色参考图下载不完整".to_string())?
         .to_vec();
     reference_asset(bytes, declared_mime.as_deref())
+}
+
+fn asset_data_url(asset: ReferenceAsset) -> String {
+    format!("data:{};base64,{}", asset.mime, BASE64_STANDARD.encode(asset.bytes))
+}
+
+#[tauri::command]
+async fn resolve_image_asset(source: String) -> Result<String, String> {
+    if source.trim().is_empty() {
+        return Err("图片地址不能为空".into());
+    }
+    let client = build_client(IMAGE_TIMEOUT)?;
+    load_reference_image(&client, source.trim())
+        .await
+        .map(asset_data_url)
 }
 
 async fn post_image_edit(
@@ -1192,6 +1520,7 @@ async fn delete_project(app: AppHandle, project_id: String) -> Result<(), String
 async fn create_storyboard(
     config: GatewayConfig,
     input: StoryboardInput,
+    retrieved_context: Option<String>,
 ) -> Result<StoryboardResponse, String> {
     config.validate()?;
     input.validate()?;
@@ -1200,7 +1529,7 @@ async fn create_storyboard(
         "model": config.text_model.trim(),
         "messages": [
             { "role": "system", "content": "你只输出严格、可解析的 JSON。" },
-            { "role": "user", "content": storyboard_prompt(&input) }
+            { "role": "user", "content": storyboard_prompt(&input, retrieved_context.as_deref()) }
         ],
         "temperature": 0.6,
         "response_format": { "type": "json_object" }
@@ -1231,8 +1560,10 @@ async fn create_storyboard(
         .filter(|content| !content.trim().is_empty())
         .ok_or_else(|| "文字模型返回为空".to_string())?;
     let storyboard_value = extract_json_object(&content)?;
+    let storyboard = normalize_storyboard(&storyboard_value, &input)?;
     Ok(StoryboardResponse {
-        storyboard: normalize_storyboard(&storyboard_value, &input)?,
+        context: normalize_chapter_context(&storyboard_value, &storyboard),
+        storyboard,
     })
 }
 
@@ -1259,13 +1590,19 @@ async fn generate_panel_image(
         .json()
         .await
         .map_err(|_| "中转站返回了无法解析的图片响应".to_string())?;
-    parse_image_response(&body)
+    let mut result = parse_image_response(&body)?;
+    if result.image_url.starts_with("http://") || result.image_url.starts_with("https://") {
+        let asset = load_reference_image(&client, &result.image_url).await?;
+        result.image_url = asset_data_url(asset);
+    }
+    Ok(result)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .manage(rag::RagTaskState::default())
         .invoke_handler(tauri::generate_handler![
             load_gateway_api_key,
             save_gateway_api_key,
@@ -1274,8 +1611,16 @@ pub fn run() {
             save_project,
             delete_project,
             test_gateway,
+            rag::test_embedding_gateway,
+            rag::load_embedding_api_key,
+            rag::save_embedding_api_key,
+            rag::get_context_index_status,
+            rag::reindex_project_context,
+            rag::retrieve_chapter_context,
+            rag::cancel_context_index,
             create_storyboard,
-            generate_panel_image
+            generate_panel_image,
+            resolve_image_asset
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1313,9 +1658,32 @@ mod tests {
             source_text: "一段测试剧情".into(),
             source_type: "plot".into(),
             panel_count: 3,
+            panel_count_mode: "fixed".into(),
             art_style: "电影感国漫".into(),
             aspect_ratio: "landscape".into(),
         }
+    }
+
+    #[test]
+    fn automatic_panel_count_scales_with_chapter_length() {
+        let mut input = storyboard_input();
+        input.source_type = "novel".into();
+        input.panel_count_mode = "auto".into();
+        input.source_text = "长篇正文。".repeat(1_500);
+
+        assert_eq!(input.automatic_panel_range(), (24, 48));
+        assert_eq!(input.panel_limit(), 48);
+        let prompt = storyboard_prompt(&input, None);
+        assert!(prompt.contains("最终必须在 24 到 48 格之间"));
+    }
+
+    #[test]
+    fn fixed_panel_count_remains_exact() {
+        let mut input = storyboard_input();
+        input.panel_count = 37;
+
+        assert_eq!(input.panel_limit(), 37);
+        assert!(storyboard_prompt(&input, None).contains("恰好 37 个连续漫画分镜"));
     }
 
     fn read_mock_request(stream: &mut TcpStream) -> Result<MockRequest, String> {
@@ -1532,6 +1900,68 @@ mod tests {
     }
 
     #[test]
+    fn legacy_storyboard_without_comic_layout_still_deserializes() {
+        let storyboard = normalize_storyboard(
+            &json!({
+                "title": "旧项目",
+                "characters": [],
+                "panels": [{ "visual": "旧分镜", "imagePrompt": "旧画面" }]
+            }),
+            &storyboard_input(),
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(storyboard).unwrap();
+        value.as_object_mut().unwrap().remove("comicLayout");
+        value.as_object_mut().unwrap().remove("scenes");
+        value["panels"][0].as_object_mut().unwrap().remove("sceneId");
+        let restored: Storyboard = serde_json::from_value(value).unwrap();
+        assert!(restored.comic_layout.is_none());
+        assert!(restored.scenes.is_empty());
+        assert!(restored.panels[0].scene_id.is_empty());
+        assert_eq!(restored.panels.len(), 1);
+    }
+
+    #[test]
+    fn upgrades_v2_database_with_context_storage() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(r#"
+            PRAGMA user_version = 2;
+            CREATE TABLE projects (
+                id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, source_type TEXT NOT NULL,
+                panel_count INTEGER NOT NULL DEFAULT 0, character_count INTEGER NOT NULL DEFAULT 0,
+                completed_count INTEGER NOT NULL DEFAULT 0, data_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE chapters (
+                project_id TEXT NOT NULL, id TEXT NOT NULL, order_index INTEGER NOT NULL,
+                title TEXT NOT NULL, source_text TEXT NOT NULL, summary TEXT NOT NULL,
+                storyboard_json TEXT, updated_at INTEGER NOT NULL,
+                PRIMARY KEY (project_id, id)
+            );
+        "#).unwrap();
+        initialize_database(&connection).unwrap();
+        let columns = connection
+            .prepare("PRAGMA table_info(chapters)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(columns.iter().any(|column| column == "context_json"));
+        assert_eq!(connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'context_embeddings'", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn resolves_data_url_assets_without_network() {
+        let resolved = tauri::async_runtime::block_on(resolve_image_asset(
+            "data:image/png;base64,iVBORw0KGgo=".into(),
+        ))
+        .unwrap();
+        assert!(resolved.starts_with("data:image/png;base64,"));
+    }
+
+    #[test]
     fn extracts_nested_gateway_error() {
         assert_eq!(
             parse_gateway_error(r#"{"error":{"message":"模型不存在"}}"#).as_deref(),
@@ -1559,7 +1989,20 @@ mod tests {
                 label: "正面".into(),
                 image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
             });
+        storyboard.scenes[0]
+            .reference_images
+            .push(CharacterReferenceImage {
+                id: "scene-reference-1".into(),
+                label: "雨夜公寓".into(),
+                image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+            });
         storyboard.panels[0].image_status = "done".into();
+        storyboard.comic_layout = Some(json!({
+            "version": 1,
+            "preset": "b5",
+            "dpi": 300,
+            "pages": [{ "id": "page-1", "placements": [] }]
+        }));
         let project = ProjectDocument {
             id: "project-test".into(),
             input: storyboard_input(),
@@ -1585,6 +2028,9 @@ mod tests {
             loaded_storyboard.characters[0].reference_images[0].label,
             "正面"
         );
+        assert_eq!(loaded_storyboard.scenes[0].reference_images[0].label, "雨夜公寓");
+        assert_eq!(loaded_storyboard.panels[0].scene_id, loaded_storyboard.scenes[0].id);
+        assert_eq!(loaded_storyboard.comic_layout.unwrap()["preset"], "b5");
     }
 
     #[test]
@@ -1615,6 +2061,11 @@ mod tests {
                 title: "第一章 雨夜".into(),
                 source_text: "林夏在雨夜回到公寓。".into(),
                 summary: "雨夜归来。".into(),
+                context: Some(ChapterContext {
+                    summary: "林夏在雨夜回到公寓。".into(),
+                    story_threads: vec![StoryThread { id: "thread-1".into(), text: "哥哥失踪".into(), status: "open".into() }],
+                    ..ChapterContext::default()
+                }),
                 storyboard: Some(chapter_storyboard),
             }],
             active_chapter_id: "chapter-one".into(),
@@ -1643,6 +2094,7 @@ mod tests {
             loaded.chapters[0].storyboard.as_ref().unwrap().panels.len(),
             1
         );
+        assert_eq!(loaded.chapters[0].context.as_ref().unwrap().story_threads[0].text, "哥哥失踪");
     }
 
     #[test]
@@ -1660,7 +2112,7 @@ mod tests {
             assert!(connection.ok);
             assert_eq!(connection.model_count, Some(2));
 
-            let storyboard = create_storyboard(config.clone(), storyboard_input())
+            let storyboard = create_storyboard(config.clone(), storyboard_input(), None)
                 .await
                 .unwrap()
                 .storyboard;

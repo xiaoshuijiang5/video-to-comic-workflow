@@ -15,6 +15,7 @@ import {
   EyeOff,
   FileText,
   FolderOpen,
+  GripVertical,
   Image as ImageIcon,
   Lock,
   LockOpen,
@@ -33,26 +34,39 @@ import {
   WandSparkles,
   X,
 } from "@lucide/vue";
+import ComicLayoutEditor from "./ComicLayoutEditor.vue";
 import {
+  cancelContextIndex,
   createPanelImage,
   createStoryboard,
   deleteProject as deleteStoredProject,
   listProjects,
+  loadEmbeddingApiKey,
   loadGatewayApiKey,
   loadProject,
   saveProject,
+  saveEmbeddingApiKey,
   saveGatewayApiKey,
+  getContextIndexStatus,
+  reindexProjectContext,
+  retrieveChapterContext,
+  testEmbeddingGateway,
   testGateway,
 } from "./api";
 import type {
   AspectRatio,
   Character,
+  ChapterContext,
+  ContextIndexStatus,
+  EmbeddingConfig,
   GatewayConfig,
   ImageQuality,
   NovelChapter,
   ProjectDraft,
   ProjectDocument,
   ProjectSummary,
+  RetrievalResult,
+  Scene,
   Storyboard,
   StoryboardInput,
   StoryboardPanel,
@@ -69,6 +83,7 @@ function defaultSourceInput(): StoryboardInput {
     sourceText: "",
     sourceType: "plot",
     panelCount: 6,
+    panelCountMode: "fixed",
     artStyle: "电影感国漫，细腻线稿，克制配色，戏剧性光影",
     aspectRatio: "landscape",
   };
@@ -81,10 +96,22 @@ const gateway = ref<GatewayConfig>({
   textModel: "gpt-5.6-terra",
   imageModel: "gpt-image-2",
 });
+const embedding = ref<EmbeddingConfig>({
+  enabled: true,
+  provider: "nvidia",
+  baseUrl: "https://integrate.api.nvidia.com/v1",
+  apiKey: "",
+  model: "nvidia/nv-embedqa-e5-v5",
+});
 const storyboard = ref<Storyboard | null>(null);
 const selectedPanelId = ref("");
 const selectedCharacterId = ref("");
 const characterFileInput = ref<HTMLInputElement | null>(null);
+const sceneFileInput = ref<HTMLInputElement | null>(null);
+const uploadSceneId = ref("");
+const selectedSceneId = ref("");
+const draggedPanelId = ref("");
+const draggedSceneId = ref("");
 const novelFileInput = ref<HTMLInputElement | null>(null);
 const chapterTextArea = ref<HTMLTextAreaElement | null>(null);
 const currentView = ref<WorkspaceView>("source");
@@ -99,11 +126,20 @@ const savingProject = ref(false);
 const loadingProject = ref(false);
 const hydratingProject = ref(false);
 const artQuality = ref<ImageQuality>("medium");
+const generationConcurrency = ref(2);
 const settingsOpen = ref(false);
 const showApiKey = ref(false);
 const testingGateway = ref(false);
 const gatewayStatus = ref<"idle" | "success" | "error">("idle");
 const gatewayMessage = ref("");
+const showEmbeddingApiKey = ref(false);
+const testingEmbedding = ref(false);
+const embeddingStatus = ref<"idle" | "success" | "error">("idle");
+const embeddingMessage = ref("");
+const contextIndex = ref<ContextIndexStatus | null>(null);
+const indexingContext = ref(false);
+const retrievedContext = ref<RetrievalResult | null>(null);
+const contextDrawerOpen = ref(false);
 const generatingStoryboard = ref(false);
 const generatingAll = ref(false);
 const cancelRequested = ref(false);
@@ -114,6 +150,9 @@ const selectedPanel = computed(() =>
 );
 const selectedCharacter = computed(() =>
   storyboard.value?.characters.find((character) => character.id === selectedCharacterId.value),
+);
+const selectedScene = computed(() =>
+  storyboard.value?.scenes.find((scene) => scene.id === selectedSceneId.value),
 );
 const activeChapter = computed(() =>
   chapters.value.find((chapter) => chapter.id === activeChapterId.value) || null,
@@ -132,6 +171,12 @@ const activeSourceText = computed({
   },
 });
 const sourceLength = computed(() => activeSourceText.value.trim().length);
+const automaticPanelRange = computed(() => {
+  if (sourceInput.value.sourceType === "plot") return "6-24 格";
+  if (sourceLength.value < 1_500) return "8-20 格";
+  if (sourceLength.value < 4_000) return "16-36 格";
+  return "24-48 格";
+});
 const novelTotalLength = computed(() =>
   chapters.value.reduce((total, chapter) => total + chapter.sourceText.trim().length, 0),
 );
@@ -161,6 +206,9 @@ const generatingCount = computed(
 const gatewayReady = computed(
   () => Boolean(gateway.value.baseUrl && gateway.value.apiKey && gateway.value.textModel && gateway.value.imageModel),
 );
+const embeddingReady = computed(
+  () => !embedding.value.enabled || Boolean(embedding.value.baseUrl && embedding.value.apiKey && embedding.value.model),
+);
 const imageSize = computed(() => {
   const sizes: Record<AspectRatio, string> = {
     square: "1024x1024",
@@ -171,7 +219,39 @@ const imageSize = computed(() => {
 });
 
 let projectSaveTimer: number | undefined;
+let contextIndexTimer: number | undefined;
+let contextIndexDirty = false;
 let lastProjectSaveError = "";
+
+const contextIndexFingerprint = computed(() => JSON.stringify({
+  sourceType: sourceInput.value.sourceType,
+  title: sourceInput.value.title,
+  chapters: chapters.value.map((chapter) => ({
+    id: chapter.id,
+    order: chapter.order,
+    title: chapter.title,
+    sourceText: chapter.sourceText,
+    summary: chapter.summary,
+    context: chapter.context,
+    storyboard: chapter.storyboard
+      ? {
+          logline: chapter.storyboard.logline,
+          characters: chapter.storyboard.characters.map(({ id, name }) => ({ id, name })),
+          scenes: chapter.storyboard.scenes.map(({ id, name, description }) => ({ id, name, description })),
+          panels: chapter.storyboard.panels.map((panel) => ({
+            id: panel.id,
+            order: panel.order,
+            scene: panel.scene,
+            sceneId: panel.sceneId,
+            visual: panel.visual,
+            narration: panel.narration,
+            dialogue: panel.dialogue,
+            characterIds: panel.characterIds,
+          })),
+        }
+      : null,
+  })),
+}));
 
 function projectDocument(): ProjectDocument {
   syncActiveChapterStoryboard();
@@ -251,6 +331,21 @@ function applyProject(project: ProjectDocument) {
   selectedCharacterId.value = storyboard.value?.characters[0]?.id || "";
   localStorage.setItem(CURRENT_PROJECT_KEY, project.id);
   hydratingProject.value = false;
+  void startContextIndex();
+}
+
+function scheduleContextReindex() {
+  if (!isTauri() || hydratingProject.value || sourceInput.value.sourceType !== "novel" || !embeddingReady.value) return;
+  contextIndexDirty = true;
+  window.clearTimeout(contextIndexTimer);
+  contextIndexTimer = window.setTimeout(() => {
+    if (indexingContext.value) return;
+    if (savingProject.value) {
+      scheduleContextReindex();
+      return;
+    }
+    void startContextIndex();
+  }, 2_500);
 }
 
 async function openStoredProject(projectId: string, saveBeforeOpen = true) {
@@ -259,6 +354,7 @@ async function openStoredProject(projectId: string, saveBeforeOpen = true) {
     return;
   }
   if (saveBeforeOpen) await flushProjectSave();
+  if (isTauri()) await cancelContextIndex().catch(() => undefined);
   loadingProject.value = true;
   try {
     const project = await loadProject(projectId);
@@ -274,6 +370,7 @@ async function openStoredProject(projectId: string, saveBeforeOpen = true) {
 
 async function createNewProject(saveBeforeCreate = true) {
   if (saveBeforeCreate) await flushProjectSave();
+  if (isTauri()) await cancelContextIndex().catch(() => undefined);
   hydratingProject.value = true;
   currentProjectId.value = crypto.randomUUID();
   sourceInput.value = defaultSourceInput();
@@ -322,7 +419,20 @@ function makeChapter(title: string, sourceText = "", chapterStoryboard: Storyboa
     title,
     sourceText,
     summary: chapterStoryboard?.logline || "",
+    context: undefined,
     storyboard: chapterStoryboard ? hydrateStoryboard(chapterStoryboard) : null,
+  };
+}
+
+function hydrateChapterContext(value?: ChapterContext): ChapterContext | undefined {
+  if (!value) return undefined;
+  return {
+    summary: value.summary || "",
+    events: Array.isArray(value.events) ? value.events : [],
+    characterStates: Array.isArray(value.characterStates) ? value.characterStates : [],
+    sceneStates: Array.isArray(value.sceneStates) ? value.sceneStates : [],
+    storyThreads: Array.isArray(value.storyThreads) ? value.storyThreads : [],
+    endingPanelIds: Array.isArray(value.endingPanelIds) ? value.endingPanelIds : [],
   };
 }
 
@@ -333,6 +443,7 @@ function hydrateChapter(chapter: NovelChapter, index: number): NovelChapter {
     title: chapter.title || `第 ${index + 1} 章`,
     sourceText: chapter.sourceText || "",
     summary: chapter.summary || chapter.storyboard?.logline || "",
+    context: hydrateChapterContext(chapter.context),
     storyboard: chapter.storyboard ? hydrateStoryboard(chapter.storyboard) : null,
   };
 }
@@ -713,6 +824,103 @@ async function handleGatewayTest() {
   }
 }
 
+function chapterIndexLabel(chapter: NovelChapter) {
+  if (!embedding.value.enabled) return "检索关闭";
+  if (indexingContext.value) return "索引中";
+  const status = contextIndex.value?.chapters.find((item) => item.chapterId === chapter.id);
+  if (!status) return "待索引";
+  return status.status === "indexed" ? "已索引" : "待更新";
+}
+
+async function handleEmbeddingTest() {
+  if (!embedding.value.enabled) {
+    embeddingStatus.value = "success";
+    embeddingMessage.value = "上下文检索已关闭";
+    return;
+  }
+  if (!embeddingReady.value) {
+    embeddingStatus.value = "error";
+    embeddingMessage.value = "请填写完整的向量服务配置";
+    return;
+  }
+  testingEmbedding.value = true;
+  embeddingStatus.value = "idle";
+  embeddingMessage.value = "";
+  try {
+    const result = await testEmbeddingGateway(embedding.value);
+    embeddingStatus.value = "success";
+    embeddingMessage.value = `连接成功 · ${result.model} · ${result.dimensions} 维`;
+  } catch (error) {
+    embeddingStatus.value = "error";
+    embeddingMessage.value = error instanceof Error ? error.message : "向量服务连接失败";
+  } finally {
+    testingEmbedding.value = false;
+  }
+}
+
+async function refreshContextIndexStatus() {
+  if (!isTauri() || sourceInput.value.sourceType !== "novel" || !embedding.value.enabled) {
+    contextIndex.value = null;
+    return;
+  }
+  try {
+    contextIndex.value = await getContextIndexStatus(currentProjectId.value, embedding.value);
+  } catch (error) {
+    contextIndex.value = {
+      status: "error",
+      indexedChunks: 0,
+      totalChunks: 0,
+      dimensions: null,
+      message: error instanceof Error ? error.message : "无法读取索引状态",
+      chapters: [],
+    };
+  }
+}
+
+async function startContextIndex(force = false) {
+  if (!isTauri() || indexingContext.value || sourceInput.value.sourceType !== "novel") return;
+  if (!embedding.value.enabled || !embeddingReady.value || !chapters.value.some((chapter) => chapter.sourceText.trim())) {
+    await refreshContextIndexStatus();
+    return;
+  }
+  contextIndexDirty = false;
+  indexingContext.value = true;
+  try {
+    await refreshContextIndexStatus();
+    if (contextIndex.value) {
+      contextIndex.value = { ...contextIndex.value, status: "indexing", message: "正在建立索引" };
+    }
+    contextIndex.value = await reindexProjectContext(currentProjectId.value, embedding.value, force);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "上下文索引失败";
+    if (!message.includes("已取消")) {
+      contextIndex.value = {
+        status: "error",
+        indexedChunks: contextIndex.value?.indexedChunks || 0,
+        totalChunks: contextIndex.value?.totalChunks || 0,
+        dimensions: contextIndex.value?.dimensions || null,
+        message,
+        chapters: contextIndex.value?.chapters || [],
+      };
+    }
+  } finally {
+    indexingContext.value = false;
+    if (contextIndexDirty) scheduleContextReindex();
+  }
+}
+
+async function stopContextIndex() {
+  if (!isTauri()) return;
+  await cancelContextIndex();
+  indexingContext.value = false;
+}
+
+function retrievedContextText(result: RetrievalResult) {
+  return result.items
+    .map((item) => `[第 ${item.chapterOrder} 章 · ${item.chapterTitle} · ${item.contentType}]\n${item.text}`)
+    .join("\n\n");
+}
+
 async function handleCreateStoryboard() {
   if (!activeSourceText.value.trim()) {
     showNotice("error", "请输入剧情或小说内容");
@@ -721,6 +929,26 @@ async function handleCreateStoryboard() {
   if (!requireGateway()) return;
   generatingStoryboard.value = true;
   try {
+    let contextText = "";
+    if (sourceInput.value.sourceType === "novel" && activeChapter.value) {
+      await flushProjectSave();
+      try {
+        retrievedContext.value = await retrieveChapterContext(
+          currentProjectId.value,
+          activeChapter.value.id,
+          embedding.value,
+        );
+        contextText = retrievedContextText(retrievedContext.value);
+      } catch (error) {
+        retrievedContext.value = {
+          items: [],
+          fallback: true,
+          message: error instanceof Error ? error.message : "上下文检索失败，本次继续生成",
+        };
+      }
+    } else {
+      retrievedContext.value = null;
+    }
     const lockedCharacters = sourceInput.value.sourceType === "novel"
       ? inheritedNovelCharacters()
       : storyboard.value?.characters.filter((character) => character.locked) || [];
@@ -731,16 +959,22 @@ async function handleCreateStoryboard() {
         : sourceInput.value.title,
       sourceText: activeSourceText.value,
     };
-    const nextStoryboard = hydrateStoryboard(await createStoryboard(gateway.value, requestInput));
+    const result = await createStoryboard(gateway.value, requestInput, contextText);
+    const nextStoryboard = hydrateStoryboard(result.storyboard);
     storyboard.value = mergeLockedCharacters(nextStoryboard, lockedCharacters);
     if (sourceInput.value.sourceType === "novel" && activeChapter.value) {
       activeChapter.value.storyboard = storyboard.value;
-      activeChapter.value.summary = storyboard.value.logline;
+      activeChapter.value.context = hydrateChapterContext(result.context);
+      activeChapter.value.summary = result.context.summary || storyboard.value.logline;
     }
     selectedPanelId.value = storyboard.value.panels[0]?.id || "";
     selectedCharacterId.value = storyboard.value.characters[0]?.id || "";
     currentView.value = storyboard.value.characters.length ? "characters" : "storyboard";
     showNotice("success", `已生成 ${storyboard.value.panels.length} 个分镜`);
+    if (sourceInput.value.sourceType === "novel") {
+      await flushProjectSave();
+      void startContextIndex();
+    }
   } catch (error) {
     showNotice("error", error instanceof Error ? error.message : "分镜生成失败");
   } finally {
@@ -767,10 +1001,13 @@ function panelPrompt(panel: StoryboardPanel) {
 }
 
 function panelReferenceImages(panel: StoryboardPanel) {
-  return panelCharacters(panel)
+  const characterImages = panelCharacters(panel)
     .flatMap((character) => character.referenceImages.map((reference) => reference.imageUrl))
-    .filter(Boolean)
-    .slice(0, 8);
+    .filter(Boolean);
+  const sceneImages = storyboard.value?.scenes
+    .find((scene) => scene.id === panel.sceneId)
+    ?.referenceImages.map((reference) => reference.imageUrl) || [];
+  return [...sceneImages, ...characterImages].filter(Boolean).slice(0, 8);
 }
 
 async function generatePanel(panel: StoryboardPanel) {
@@ -813,7 +1050,8 @@ async function handleGenerateAll() {
       await generatePanel(panel);
     }
   };
-  await Promise.all([worker(), worker()]);
+  const workerCount = Math.min(queue.length, generationConcurrency.value);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
   queue.forEach((panel) => {
     if (panel.imageStatus === "queued") panel.imageStatus = "idle";
   });
@@ -835,6 +1073,109 @@ function movePanel(panel: StoryboardPanel, direction: -1 | 1) {
   storyboard.value.panels.forEach((current, order) => (current.order = order + 1));
 }
 
+function movePanelTo(panelId: string, targetId: string) {
+  if (!storyboard.value || panelId === targetId) return;
+  const source = storyboard.value.panels.findIndex((panel) => panel.id === panelId);
+  const target = storyboard.value.panels.findIndex((panel) => panel.id === targetId);
+  if (source < 0 || target < 0) return;
+  const [panel] = storyboard.value.panels.splice(source, 1);
+  storyboard.value.panels.splice(target, 0, panel);
+  storyboard.value.panels.forEach((item, index) => (item.order = index + 1));
+}
+
+function normalizePanelOrder() {
+  if (!storyboard.value) return;
+  const assigned = new Set<string>();
+  const ordered = storyboard.value.scenes.flatMap((scene) =>
+    storyboard.value!.panels.filter((panel) => {
+      if (panel.sceneId !== scene.id) return false;
+      assigned.add(panel.id);
+      return true;
+    }),
+  );
+  ordered.push(...storyboard.value.panels.filter((panel) => !assigned.has(panel.id)));
+  storyboard.value.panels.splice(0, storyboard.value.panels.length, ...ordered);
+  storyboard.value.panels.forEach((panel, index) => (panel.order = index + 1));
+}
+
+function dropPanelOnPanel(panelId: string, targetId: string, sceneId: string) {
+  assignPanelScene(panelId, sceneId);
+  movePanelTo(panelId, targetId);
+  normalizePanelOrder();
+}
+
+function movePanelToSceneEnd(panelId: string, sceneId: string) {
+  if (!storyboard.value) return;
+  assignPanelScene(panelId, sceneId);
+  const source = storyboard.value.panels.findIndex((panel) => panel.id === panelId);
+  if (source < 0) return;
+  const [panel] = storyboard.value.panels.splice(source, 1);
+  storyboard.value.panels.push(panel);
+  normalizePanelOrder();
+}
+
+function moveSceneTo(sceneId: string, targetId: string) {
+  if (!storyboard.value || sceneId === targetId) return;
+  const source = storyboard.value.scenes.findIndex((scene) => scene.id === sceneId);
+  const target = storyboard.value.scenes.findIndex((scene) => scene.id === targetId);
+  if (source < 0 || target < 0) return;
+  const [scene] = storyboard.value.scenes.splice(source, 1);
+  storyboard.value.scenes.splice(target, 0, scene);
+  normalizePanelOrder();
+}
+
+function assignPanelScene(panelId: string, sceneId: string) {
+  if (!storyboard.value) return;
+  const panel = storyboard.value.panels.find((item) => item.id === panelId);
+  const scene = storyboard.value.scenes.find((item) => item.id === sceneId);
+  if (!panel || !scene) return;
+  panel.sceneId = scene.id;
+  panel.scene = scene.name;
+  selectedSceneId.value = scene.id;
+}
+
+function syncPanelScene(panel: StoryboardPanel) {
+  const scene = storyboard.value?.scenes.find((item) => item.id === panel.sceneId);
+  if (scene) panel.scene = scene.name;
+}
+
+function renameScene(scene: Scene) {
+  if (!storyboard.value) return;
+  storyboard.value.panels
+    .filter((panel) => panel.sceneId === scene.id)
+    .forEach((panel) => (panel.scene = scene.name));
+}
+
+function addScene() {
+  if (!storyboard.value) return;
+  const scene: Scene = {
+    id: `scene-local-${Date.now()}`,
+    name: `新场景 ${storyboard.value.scenes.length + 1}`,
+    description: "",
+    referenceImages: [],
+  };
+  storyboard.value.scenes.push(scene);
+  selectedSceneId.value = scene.id;
+}
+
+function deleteScene(scene: Scene) {
+  if (!storyboard.value) return;
+  if (storyboard.value.scenes.length <= 1) {
+    showNotice("error", "至少保留一个场景");
+    return;
+  }
+  const fallback = storyboard.value.scenes.find((item) => item.id !== scene.id)!;
+  storyboard.value.panels
+    .filter((panel) => panel.sceneId === scene.id)
+    .forEach((panel) => {
+      panel.sceneId = fallback.id;
+      panel.scene = fallback.name;
+    });
+  storyboard.value.scenes = storyboard.value.scenes.filter((item) => item.id !== scene.id);
+  selectedSceneId.value = fallback.id;
+  normalizePanelOrder();
+}
+
 function deletePanel(panel: StoryboardPanel) {
   if (!storyboard.value) return;
   const index = storyboard.value.panels.findIndex((item) => item.id === panel.id);
@@ -843,12 +1184,14 @@ function deletePanel(panel: StoryboardPanel) {
   selectedPanelId.value = storyboard.value.panels[Math.min(index, storyboard.value.panels.length - 1)]?.id || "";
 }
 
-function addPanel() {
+function addPanel(sceneId = selectedSceneId.value) {
   if (!storyboard.value) return;
+  const scene = storyboard.value.scenes.find((item) => item.id === sceneId) || storyboard.value.scenes[0];
   const panel: StoryboardPanel = {
     id: `panel-local-${Date.now()}`,
     order: storyboard.value.panels.length + 1,
-    scene: "新场景",
+    scene: scene?.name || "新场景",
+    sceneId: scene?.id || "",
     shotType: "中景",
     visual: "",
     narration: "",
@@ -860,6 +1203,7 @@ function addPanel() {
     imageError: "",
   };
   storyboard.value.panels.push(panel);
+  normalizePanelOrder();
   selectedPanelId.value = panel.id;
   nextTick(() => document.querySelector(".inspector")?.scrollTo({ top: 0, behavior: "smooth" }));
 }
@@ -878,6 +1222,21 @@ function hydrateStoryboard(value: Storyboard): Storyboard {
     };
   });
   const characterIds = new Set(characters.map((character) => character.id));
+  const scenes: Scene[] = (Array.isArray(value.scenes) ? value.scenes : []).map((scene) => ({
+    ...scene,
+    description: scene.description || "",
+    referenceImages: Array.isArray(scene.referenceImages) ? scene.referenceImages : [],
+  }));
+  for (const panel of value.panels || []) {
+    if (!scenes.some((scene) => scene.name === panel.scene)) {
+      scenes.push({
+        id: `scene-${crypto.randomUUID()}`,
+        name: panel.scene || "未命名场景",
+        description: "",
+        referenceImages: [],
+      });
+    }
+  }
   const panels = (value.panels || []).map((panel) => {
     const linked = Array.isArray(panel.characterIds)
       ? panel.characterIds.filter((id) => characterIds.has(id))
@@ -886,9 +1245,11 @@ function hydrateStoryboard(value: Storyboard): Storyboard {
             `${panel.visual} ${panel.dialogue} ${panel.imagePrompt}`.includes(character.name),
           )
           .map((character) => character.id);
-    return { ...panel, characterIds: linked };
+    const scene = scenes.find((item) => item.id === panel.sceneId)
+      || scenes.find((item) => item.name === panel.scene);
+    return { ...panel, characterIds: linked, sceneId: scene?.id || "" };
   });
-  return { ...value, characters, panels };
+  return { ...value, characters, scenes, panels };
 }
 
 function mergeLockedCharacters(next: Storyboard, lockedCharacters: Character[]) {
@@ -952,6 +1313,36 @@ function fileToDataUrl(file: File) {
 
 function openReferenceUpload() {
   characterFileInput.value?.click();
+}
+
+function openSceneUpload(scene: Scene) {
+  uploadSceneId.value = scene.id;
+  sceneFileInput.value?.click();
+}
+
+async function handleSceneUpload(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const files = Array.from(input.files || []);
+  input.value = "";
+  const scene = storyboard.value?.scenes.find((item) => item.id === uploadSceneId.value);
+  if (!scene || !files.length) return;
+  const remaining = 4 - scene.referenceImages.length;
+  try {
+    for (const file of files.slice(0, remaining)) {
+      if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+        throw new Error(`${file.name} 不是 PNG、JPEG 或 WebP`);
+      }
+      if (file.size > 15 * 1024 * 1024) throw new Error(`${file.name} 超过 15 MB`);
+      scene.referenceImages.push({
+        id: `scene-reference-${Date.now()}-${scene.referenceImages.length + 1}`,
+        label: file.name.replace(/\.[^.]+$/, ""),
+        imageUrl: await fileToDataUrl(file),
+      });
+    }
+    if (files.length > remaining) showNotice("error", "每个场景最多保留 4 张参考图");
+  } catch (error) {
+    showNotice("error", error instanceof Error ? error.message : "场景图读取失败");
+  }
 }
 
 async function handleReferenceUpload(event: Event) {
@@ -1050,22 +1441,44 @@ async function saveSettings() {
     gatewayMessage.value = error instanceof Error ? error.message : "API Key 保存失败";
     return;
   }
+  if (embedding.value.enabled) {
+    if (!embedding.value.baseUrl || !embedding.value.apiKey || !embedding.value.model) {
+      embeddingStatus.value = "error";
+      embeddingMessage.value = "请填写完整的向量服务配置";
+      return;
+    }
+    try {
+      await saveEmbeddingApiKey(embedding.value.baseUrl, embedding.value.apiKey);
+    } catch (error) {
+      embeddingStatus.value = "error";
+      embeddingMessage.value = error instanceof Error ? error.message : "向量 API Key 保存失败";
+      return;
+    }
+  }
   localStorage.setItem(
     CONFIG_KEY,
     JSON.stringify({
       baseUrl: gateway.value.baseUrl,
       textModel: gateway.value.textModel,
       imageModel: gateway.value.imageModel,
+      generationConcurrency: generationConcurrency.value,
+      embedding: {
+        enabled: embedding.value.enabled,
+        provider: embedding.value.provider,
+        baseUrl: embedding.value.baseUrl,
+        model: embedding.value.model,
+      },
     }),
   );
   settingsOpen.value = false;
-  showNotice("success", "中转站配置已保存");
+  showNotice("success", "模型与检索配置已保存");
+  if (sourceInput.value.sourceType === "novel") void startContextIndex(true);
 }
 
 function exportProject() {
   syncActiveChapterStoryboard();
   const payload = {
-    version: 3,
+    version: 5,
     exportedAt: new Date().toISOString(),
     input: sourceInput.value,
     storyboard: sourceInput.value.sourceType === "novel" ? null : storyboard.value,
@@ -1131,6 +1544,8 @@ watch(
   { deep: true },
 );
 
+watch(contextIndexFingerprint, scheduleContextReindex, { flush: "sync" });
+
 watch(chapterQuery, () => {
   chapterPage.value = 1;
 });
@@ -1139,17 +1554,60 @@ watch(chapterPageCount, (count) => {
   if (chapterPage.value > count) chapterPage.value = count;
 });
 
+watch(storyboard, (value) => {
+  if (!value?.scenes.some((scene) => scene.id === selectedSceneId.value)) {
+    selectedSceneId.value = value?.scenes[0]?.id || "";
+  }
+});
+
 onMounted(async () => {
   hydratingProject.value = true;
+  if (import.meta.env.DEV && new URLSearchParams(window.location.search).get("demo") === "layout") {
+    const { layoutDemoStoryboard } = await import("./layout-demo");
+    storyboard.value = layoutDemoStoryboard();
+    sourceInput.value.title = storyboard.value.title;
+    selectedPanelId.value = storyboard.value.panels[0]?.id || "";
+    selectedCharacterId.value = storyboard.value.characters[0]?.id || "";
+    currentView.value = "layout";
+    hydratingProject.value = false;
+    return;
+  }
   try {
     const config = JSON.parse(localStorage.getItem(CONFIG_KEY) || "null");
     if (config) {
-      gateway.value = { ...gateway.value, ...config, apiKey: "" };
+      const storedConcurrency = Number(config.generationConcurrency);
+      generationConcurrency.value = Number.isInteger(storedConcurrency)
+        ? Math.max(1, Math.min(8, storedConcurrency))
+        : 2;
+      gateway.value = {
+        ...gateway.value,
+        baseUrl: typeof config.baseUrl === "string" ? config.baseUrl : gateway.value.baseUrl,
+        textModel: typeof config.textModel === "string" ? config.textModel : gateway.value.textModel,
+        imageModel: typeof config.imageModel === "string" ? config.imageModel : gateway.value.imageModel,
+        apiKey: "",
+      };
+      if (config.embedding && typeof config.embedding === "object") {
+        embedding.value = {
+          ...embedding.value,
+          enabled: config.embedding.enabled !== false,
+          provider: config.embedding.provider === "custom" ? "custom" : "nvidia",
+          baseUrl: typeof config.embedding.baseUrl === "string" ? config.embedding.baseUrl : embedding.value.baseUrl,
+          model: typeof config.embedding.model === "string" ? config.embedding.model : embedding.value.model,
+          apiKey: "",
+        };
+      }
       if (gateway.value.baseUrl) {
         try {
           gateway.value.apiKey = (await loadGatewayApiKey(gateway.value.baseUrl)) || "";
         } catch {
           gateway.value.apiKey = "";
+        }
+      }
+      if (embedding.value.baseUrl) {
+        try {
+          embedding.value.apiKey = (await loadEmbeddingApiKey(embedding.value.baseUrl)) || "";
+        } catch {
+          embedding.value.apiKey = "";
         }
       }
     }
@@ -1258,6 +1716,15 @@ onMounted(async () => {
             <span><b>分镜与画面</b><small>{{ storyboard ? `${completedCount}/${storyboard.panels.length} 已出图` : "未生成" }}</small></span>
             <ChevronRight :size="16" />
           </button>
+          <button
+            :disabled="!storyboard"
+            :class="{ active: currentView === 'layout' }"
+            @click="storyboard && (currentView = 'layout')"
+          >
+            <span class="step-index">4</span>
+            <span><b>排版与导出</b><small>{{ storyboard?.comicLayout ? `${storyboard.comicLayout.pages.length} 页` : "待排版" }}</small></span>
+            <ChevronRight :size="16" />
+          </button>
         </nav>
 
         <div class="sidebar-status" v-if="storyboard">
@@ -1277,6 +1744,7 @@ onMounted(async () => {
             </div>
             <div class="toolbar-actions">
               <button class="text-button" @click="fillExample"><FileText :size="16" />填入示例</button>
+              <button v-if="retrievedContext" class="secondary-button" @click="contextDrawerOpen = true"><Search :size="16" />引用上下文 {{ retrievedContext.items.length }}</button>
               <button class="primary-button" :disabled="generatingStoryboard || !sourceLength" @click="handleCreateStoryboard">
                 <LoaderCircle v-if="generatingStoryboard" class="spin" :size="17" />
                 <WandSparkles v-else :size="17" />
@@ -1338,7 +1806,7 @@ onMounted(async () => {
                       @click="selectChapter(chapter)"
                     >
                       <span>{{ String(chapter.order).padStart(2, "0") }}</span>
-                      <div><b>{{ chapter.title }}</b><small>{{ chapter.sourceText.trim().length.toLocaleString() }} 字 · {{ chapterStatus(chapter) }}</small></div>
+                      <div><b>{{ chapter.title }}</b><small>{{ chapter.sourceText.trim().length.toLocaleString() }} 字 · {{ chapterStatus(chapter) }} · {{ chapterIndexLabel(chapter) }}</small></div>
                       <ChevronRight :size="15" />
                     </button>
                   </div>
@@ -1373,6 +1841,26 @@ onMounted(async () => {
                     <span>章节摘要</span>
                     <textarea v-model="activeChapter.summary" rows="2" placeholder="生成分镜后会自动写入，也可以手动补充"></textarea>
                   </label>
+                  <details v-if="activeChapter.context" class="chapter-memory">
+                    <summary>章节记忆 <span>{{ activeChapter.context.events.length }} 个事件 · {{ activeChapter.context.storyThreads.length }} 条伏笔</span></summary>
+                    <label class="field"><span>连续性摘要</span><textarea v-model="activeChapter.context.summary" rows="3"></textarea></label>
+                    <div v-if="activeChapter.context.events.length" class="memory-list">
+                      <span>剧情事件</span>
+                      <textarea v-for="(event, index) in activeChapter.context.events" :key="`event-${index}`" v-model="event.summary" rows="2"></textarea>
+                    </div>
+                    <div v-if="activeChapter.context.characterStates.length" class="memory-list">
+                      <span>角色状态</span>
+                      <label v-for="(state, index) in activeChapter.context.characterStates" :key="`character-state-${index}`"><b>{{ state.name || state.characterId }}</b><textarea v-model="state.state" rows="2"></textarea></label>
+                    </div>
+                    <div v-if="activeChapter.context.sceneStates.length" class="memory-list">
+                      <span>场景状态</span>
+                      <label v-for="(state, index) in activeChapter.context.sceneStates" :key="`scene-state-${index}`"><b>{{ state.name || state.sceneId }}</b><textarea v-model="state.state" rows="2"></textarea></label>
+                    </div>
+                    <div v-if="activeChapter.context.storyThreads.length" class="memory-list">
+                      <span>伏笔</span>
+                      <label v-for="thread in activeChapter.context.storyThreads" :key="thread.id"><select v-model="thread.status"><option value="open">未回收</option><option value="resolved">已回收</option></select><textarea v-model="thread.text" rows="2"></textarea></label>
+                    </div>
+                  </details>
                 </section>
               </div>
             </div>
@@ -1380,16 +1868,21 @@ onMounted(async () => {
             <aside class="generation-options">
               <div class="options-heading">
                 <h2>生成设置</h2>
-                <span>{{ sourceInput.panelCount }} 格</span>
+                <span>{{ sourceInput.panelCountMode === "auto" ? automaticPanelRange : `${sourceInput.panelCount} 格` }}</span>
               </div>
 
               <div class="field">
                 <span>分镜数量</span>
-                <div class="stepper">
+                <div class="segmented-control panel-count-mode">
+                  <button :class="{ selected: sourceInput.panelCountMode !== 'auto' }" @click="sourceInput.panelCountMode = 'fixed'">固定</button>
+                  <button :class="{ selected: sourceInput.panelCountMode === 'auto' }" @click="sourceInput.panelCountMode = 'auto'"><Sparkles :size="14" />AI 自动</button>
+                </div>
+                <div v-if="sourceInput.panelCountMode !== 'auto'" class="stepper">
                   <button title="减少" :disabled="sourceInput.panelCount <= 3" @click="sourceInput.panelCount--"><Minus :size="16" /></button>
                   <b>{{ sourceInput.panelCount }}</b>
-                  <button title="增加" :disabled="sourceInput.panelCount >= 16" @click="sourceInput.panelCount++"><Plus :size="16" /></button>
+                  <button title="增加" :disabled="sourceInput.panelCount >= 64" @click="sourceInput.panelCount++"><Plus :size="16" /></button>
                 </div>
+                <div v-else class="automatic-panel-count"><Sparkles :size="15" /><b>{{ automaticPanelRange }}</b></div>
               </div>
 
               <label class="field">
@@ -1415,6 +1908,15 @@ onMounted(async () => {
               <div class="gateway-summary" :class="{ ready: gatewayReady }">
                 <span><i></i>{{ gatewayReady ? gateway.imageModel : "尚未配置中转站" }}</span>
                 <button @click="settingsOpen = true">{{ gatewayReady ? "修改" : "配置" }}</button>
+              </div>
+              <div v-if="sourceInput.sourceType === 'novel'" class="rag-summary" :class="{ ready: contextIndex?.status === 'ready' }">
+                <div>
+                  <span>上下文索引</span>
+                  <b>{{ indexingContext ? "索引中" : contextIndex?.message || (embedding.enabled ? "待建立" : "已关闭") }}</b>
+                  <small v-if="contextIndex?.totalChunks">{{ contextIndex.indexedChunks }}/{{ contextIndex.totalChunks }} 个切片<span v-if="contextIndex.dimensions"> · {{ contextIndex.dimensions }} 维</span></small>
+                </div>
+                <button v-if="indexingContext" class="icon-button" title="停止索引" @click="stopContextIndex"><CircleStop :size="16" /></button>
+                <button v-else class="icon-button" title="重新建立索引" :disabled="!embedding.enabled" @click="startContextIndex(true)"><RefreshCw :size="16" /></button>
               </div>
             </aside>
           </div>
@@ -1528,7 +2030,7 @@ onMounted(async () => {
           </div>
         </section>
 
-        <section v-else-if="storyboard" class="storyboard-view">
+        <section v-else-if="currentView === 'storyboard' && storyboard" class="storyboard-view">
           <div class="workspace-toolbar storyboard-toolbar">
             <div>
               <button class="back-button" @click="currentView = 'characters'"><ArrowLeft :size="15" />角色设定</button>
@@ -1545,6 +2047,8 @@ onMounted(async () => {
                 </select>
               </label>
               <button class="icon-button bordered" title="导出项目 JSON" @click="exportProject"><Download :size="17" /></button>
+              <button v-if="retrievedContext" class="secondary-button" @click="contextDrawerOpen = true"><Search :size="16" />引用上下文 {{ retrievedContext.items.length }}</button>
+              <button class="secondary-button" @click="currentView = 'layout'">进入排版<ChevronRight :size="17" /></button>
               <button v-if="generatingAll" class="danger-button" @click="stopGenerateAll"><CircleStop :size="17" />停止排队</button>
               <button v-else class="primary-button" @click="handleGenerateAll"><Sparkles :size="17" />生成全部画面</button>
             </div>
@@ -1562,42 +2066,67 @@ onMounted(async () => {
           </div>
 
           <div class="storyboard-layout">
-            <div class="panel-browser">
-              <div class="panel-grid">
+            <div class="scene-board">
+              <section
+                v-for="scene in storyboard.scenes"
+                :key="scene.id"
+                class="scene-row"
+                :class="{ selected: selectedScene?.id === scene.id }"
+                @dragover.prevent
+                @drop="draggedSceneId ? moveSceneTo(draggedSceneId, scene.id) : movePanelToSceneEnd(draggedPanelId, scene.id)"
+              >
                 <article
-                  v-for="panel in storyboard.panels"
-                  :key="panel.id"
-                  class="panel-card"
-                  :class="{ selected: panel.id === selectedPanelId }"
-                  @click="selectedPanelId = panel.id"
+                  class="scene-lead"
+                  @click="selectedSceneId = scene.id"
+                  @dragover.prevent
+                  @drop.stop="draggedSceneId ? moveSceneTo(draggedSceneId, scene.id) : movePanelToSceneEnd(draggedPanelId, scene.id)"
                 >
-                  <div class="panel-image" :class="sourceInput.aspectRatio">
-                    <img v-if="panel.imageUrl" :src="panel.imageUrl" :alt="panel.visual" />
-                    <div v-else-if="panel.imageStatus === 'generating'" class="image-state generating">
-                      <LoaderCircle class="spin" :size="25" /><span>生成中</span>
-                    </div>
-                    <div v-else-if="panel.imageStatus === 'queued'" class="image-state"><span>等待生成</span></div>
-                    <div v-else-if="panel.imageStatus === 'error'" class="image-state error">
-                      <AlertCircle :size="22" /><span>生成失败</span>
-                    </div>
-                    <div v-else class="image-state"><ImageIcon :size="23" /><span>尚未出图</span></div>
-                    <span class="panel-number">{{ String(panel.order).padStart(2, "0") }}</span>
-                    <button
-                      v-if="panel.imageUrl"
-                      class="regenerate-overlay"
-                      title="重新生成"
-                      @click.stop="generatePanel(panel)"
-                    ><RefreshCw :size="16" /></button>
+                  <button class="scene-drag" title="拖动场景排序" draggable="true" @dragstart.stop="draggedSceneId = scene.id" @dragend="draggedSceneId = ''"><GripVertical :size="16" /></button>
+                  <button class="scene-thumbnail" title="上传场景参考图" @click.stop="openSceneUpload(scene)">
+                    <img v-if="scene.referenceImages[0]?.imageUrl" :src="scene.referenceImages[0].imageUrl" :alt="scene.name" />
+                    <Upload v-else :size="18" />
+                    <small v-if="scene.referenceImages.length">{{ scene.referenceImages.length }}</small>
+                  </button>
+                  <div>
+                    <input v-model="scene.name" aria-label="场景名称" @input="renameScene(scene)" />
+                    <span>{{ storyboard.panels.filter((panel) => panel.sceneId === scene.id).length }} 个分镜</span>
                   </div>
-                  <div class="panel-card-body">
-                    <div><span>{{ panel.scene }}</span><b>{{ panel.shotType }}</b></div>
-                    <p>{{ panel.visual || "等待补充画面描述" }}</p>
-                    <blockquote v-if="panel.dialogue">“{{ panel.dialogue }}”</blockquote>
-                  </div>
+                  <button class="scene-delete" title="删除场景" @click.stop="deleteScene(scene)"><Trash2 :size="14" /></button>
                 </article>
 
-                <button class="add-panel-card" @click="addPanel"><Plus :size="22" /><span>添加分镜</span></button>
-              </div>
+                <div class="scene-panel-list">
+                  <article
+                    v-for="panel in storyboard.panels.filter((panel) => panel.sceneId === scene.id)"
+                    :key="panel.id"
+                    class="panel-card"
+                    :class="{ selected: panel.id === selectedPanelId }"
+                    draggable="true"
+                    @click="selectedPanelId = panel.id; selectedSceneId = scene.id"
+                    @dragstart.stop="draggedPanelId = panel.id"
+                    @dragend="draggedPanelId = ''"
+                    @dragover.prevent
+                    @drop.stop="dropPanelOnPanel(draggedPanelId, panel.id, scene.id)"
+                  >
+                    <div class="panel-image" :class="sourceInput.aspectRatio">
+                      <img v-if="panel.imageUrl" :src="panel.imageUrl" :alt="panel.visual" />
+                      <div v-else-if="panel.imageStatus === 'generating'" class="image-state generating"><LoaderCircle class="spin" :size="25" /><span>生成中</span></div>
+                      <div v-else-if="panel.imageStatus === 'queued'" class="image-state"><span>等待生成</span></div>
+                      <div v-else-if="panel.imageStatus === 'error'" class="image-state error"><AlertCircle :size="22" /><span>生成失败</span></div>
+                      <div v-else class="image-state"><ImageIcon :size="23" /><span>尚未出图</span></div>
+                      <span class="panel-number">{{ String(panel.order).padStart(2, "0") }}</span>
+                      <button v-if="panel.imageUrl" class="regenerate-overlay" title="重新生成" @click.stop="generatePanel(panel)"><RefreshCw :size="16" /></button>
+                    </div>
+                    <div class="panel-card-body">
+                      <div><span><GripVertical :size="12" />{{ panel.scene }}</span><b>{{ panel.shotType }}</b></div>
+                      <p>{{ panel.visual || "等待补充画面描述" }}</p>
+                      <blockquote v-if="panel.dialogue">“{{ panel.dialogue }}”</blockquote>
+                    </div>
+                  </article>
+                  <button class="add-panel-card" @click="addPanel(scene.id)"><Plus :size="20" /><span>添加分镜</span></button>
+                </div>
+              </section>
+              <button class="add-scene-row" @click="addScene"><Plus :size="18" /><span>添加场景</span></button>
+              <input ref="sceneFileInput" class="hidden-file-input" type="file" accept="image/png,image/jpeg,image/webp" multiple @change="handleSceneUpload" />
             </div>
 
             <aside v-if="selectedPanel" class="inspector">
@@ -1610,7 +2139,7 @@ onMounted(async () => {
                 </div>
               </div>
 
-              <label class="field"><span>场景</span><input v-model="selectedPanel.scene" /></label>
+              <label class="field"><span>所属场景</span><select v-model="selectedPanel.sceneId" @change="syncPanelScene(selectedPanel)"><option v-for="scene in storyboard.scenes" :key="scene.id" :value="scene.id">{{ scene.name }}</option></select></label>
               <label class="field"><span>景别 / 机位</span><input v-model="selectedPanel.shotType" /></label>
               <div v-if="storyboard.characters.length" class="field panel-character-field">
                 <span>出场角色</span>
@@ -1646,6 +2175,12 @@ onMounted(async () => {
             </aside>
           </div>
         </section>
+        <ComicLayoutEditor
+          v-else-if="currentView === 'layout' && storyboard"
+          :storyboard="storyboard"
+          @back="currentView = 'storyboard'"
+          @notice="showNotice"
+        />
       </main>
     </div>
 
@@ -1686,11 +2221,12 @@ onMounted(async () => {
     <div v-if="settingsOpen" class="modal-backdrop" @mousedown.self="settingsOpen = false">
       <section class="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
         <div class="modal-heading">
-          <div><span>模型连接</span><h2 id="settings-title">GPT 生图中转站</h2></div>
+          <div><span>模型连接</span><h2 id="settings-title">模型与上下文检索</h2></div>
           <button class="icon-button" title="关闭" @click="settingsOpen = false"><X :size="18" /></button>
         </div>
 
         <div class="settings-form">
+          <div class="settings-section-heading"><span>生成模型</span><small>文字拆解与画面生成</small></div>
           <label class="field"><span>Base URL</span><input v-model.trim="gateway.baseUrl" placeholder="https://your-gateway.example/v1" /></label>
           <label class="field">
             <span>API Key</span>
@@ -1705,6 +2241,29 @@ onMounted(async () => {
             <label class="field"><span>文字模型</span><input v-model.trim="gateway.textModel" /></label>
             <label class="field"><span>生图模型</span><input v-model.trim="gateway.imageModel" /></label>
           </div>
+          <label class="field">
+            <span>批量出图并发数</span>
+            <select v-model.number="generationConcurrency">
+              <option v-for="count in 8" :key="count" :value="count">{{ count }} 个请求</option>
+            </select>
+            <small>设置会在下一次“生成全部画面”时生效</small>
+          </label>
+          <div class="settings-section-heading"><span>上下文检索</span><small>小说章节使用本地 RAG</small></div>
+          <label class="toggle-field"><input v-model="embedding.enabled" type="checkbox" /><span><b>启用检索式上下文</b><small>后台增量索引，生成失败时自动降级</small></span></label>
+          <template v-if="embedding.enabled">
+            <div class="two-fields">
+              <label class="field"><span>服务类型</span><select v-model="embedding.provider"><option value="nvidia">NVIDIA NIM</option><option value="custom">兼容接口</option></select></label>
+              <label class="field"><span>向量模型</span><input v-model.trim="embedding.model" /></label>
+            </div>
+            <label class="field"><span>Embedding Base URL</span><input v-model.trim="embedding.baseUrl" placeholder="https://integrate.api.nvidia.com/v1" /></label>
+            <label class="field">
+              <span>Embedding API Key</span>
+              <div class="secret-input">
+                <input v-model="embedding.apiKey" :type="showEmbeddingApiKey ? 'text' : 'password'" placeholder="nvapi-..." autocomplete="off" />
+                <button :title="showEmbeddingApiKey ? '隐藏密钥' : '显示密钥'" @click="showEmbeddingApiKey = !showEmbeddingApiKey"><EyeOff v-if="showEmbeddingApiKey" :size="17" /><Eye v-else :size="17" /></button>
+              </div>
+            </label>
+          </template>
         </div>
 
         <div v-if="gatewayMessage" class="connection-result" :class="gatewayStatus">
@@ -1712,17 +2271,44 @@ onMounted(async () => {
           <AlertCircle v-else :size="16" />
           {{ gatewayMessage }}
         </div>
+        <div v-if="embeddingMessage" class="connection-result" :class="embeddingStatus">
+          <Check v-if="embeddingStatus === 'success'" :size="16" />
+          <AlertCircle v-else :size="16" />
+          {{ embeddingMessage }}
+        </div>
 
         <div class="modal-footer">
-          <span>API Key 保存在 Windows 凭据管理器</span>
+          <span>两个 API Key 分别保存在 Windows 凭据管理器</span>
           <div>
             <button class="secondary-button" :disabled="testingGateway" @click="handleGatewayTest">
               <LoaderCircle v-if="testingGateway" class="spin" :size="16" />
               <RefreshCw v-else :size="16" />测试连接
             </button>
+            <button class="secondary-button" :disabled="testingEmbedding || !embedding.enabled" @click="handleEmbeddingTest">
+              <LoaderCircle v-if="testingEmbedding" class="spin" :size="16" />
+              <Search v-else :size="16" />测试向量
+            </button>
             <button class="primary-button" @click="saveSettings">保存配置</button>
           </div>
         </div>
+      </section>
+    </div>
+
+    <div v-if="contextDrawerOpen && retrievedContext" class="modal-backdrop" @mousedown.self="contextDrawerOpen = false">
+      <section class="settings-modal context-modal" role="dialog" aria-modal="true" aria-labelledby="context-title">
+        <div class="modal-heading">
+          <div><span>{{ retrievedContext.fallback ? "连续性降级" : "本地语义检索" }}</span><h2 id="context-title">本次引用上下文</h2></div>
+          <button class="icon-button" title="关闭" @click="contextDrawerOpen = false"><X :size="18" /></button>
+        </div>
+        <div class="context-result-summary" :class="{ fallback: retrievedContext.fallback }"><AlertCircle v-if="retrievedContext.fallback" :size="16" /><Check v-else :size="16" />{{ retrievedContext.message }}</div>
+        <div class="context-result-list">
+          <article v-for="item in retrievedContext.items" :key="item.id">
+            <div><b>第 {{ item.chapterOrder }} 章 · {{ item.chapterTitle }}</b><span>{{ item.contentType }}<template v-if="!retrievedContext.fallback"> · {{ Math.round(item.score * 100) }}%</template></span></div>
+            <p>{{ item.text }}</p>
+          </article>
+          <div v-if="!retrievedContext.items.length" class="projects-empty"><Search :size="22" /><span>本章没有可引用的历史上下文</span></div>
+        </div>
+        <div class="modal-footer"><span>当前正文始终优先于历史上下文</span><button class="primary-button" @click="contextDrawerOpen = false">关闭</button></div>
       </section>
     </div>
 
