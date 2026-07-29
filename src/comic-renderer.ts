@@ -37,6 +37,58 @@ export function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: 
   return lines.length ? lines : [""];
 }
 
+export function wrapTextWithLimit(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  charactersPerLine = 0,
+): string[] {
+  const limit = Math.max(0, Math.floor(charactersPerLine));
+  if (!limit) return wrapText(ctx, text, maxWidth);
+  const lines: string[] = [];
+  for (const paragraph of text.split("\n")) {
+    let line = "";
+    for (const character of paragraph) {
+      const candidate = line + character;
+      if (line && (line.length >= limit || ctx.measureText(candidate).width > maxWidth)) {
+        lines.push(line);
+        line = character;
+      } else {
+        line = candidate;
+      }
+    }
+    lines.push(line);
+  }
+  return lines.length ? lines : [""];
+}
+
+export function verticalTextColumns(text: string, charactersPerColumn: number, requestedColumns = 0): string[] {
+  const columnCount = Math.max(0, Math.floor(requestedColumns));
+  if (columnCount) {
+    const characters = [...text.replace(/\n/g, "")];
+    if (!characters.length) return [""];
+    const capacity = Math.max(1, Math.ceil(characters.length / columnCount));
+    const columns: string[] = [];
+    for (let index = 0; index < characters.length; index += capacity) {
+      columns.push(characters.slice(index, index + capacity).join(""));
+    }
+    return columns;
+  }
+  const capacity = Math.max(1, Math.floor(charactersPerColumn));
+  const columns: string[] = [];
+  for (const paragraph of text.split("\n")) {
+    const characters = [...paragraph];
+    if (!characters.length) {
+      columns.push("");
+      continue;
+    }
+    for (let index = 0; index < characters.length; index += capacity) {
+      columns.push(characters.slice(index, index + capacity).join(""));
+    }
+  }
+  return columns.length ? columns : [""];
+}
+
 function drawTextBox(
   ctx: CanvasRenderingContext2D,
   box: ComicTextBox,
@@ -47,10 +99,13 @@ function drawTextBox(
   const width = box.width * frame.width;
   const height = box.height * frame.height;
   const fontSize = Math.max(12, box.fontSize * (frame.width / 1000));
+  const backgroundColor = box.backgroundColor || "#ffffff";
+  const borderColor = box.borderColor || (box.type === "sfx" ? "#ffffff" : "#111111");
+  const textColor = box.textColor || "#111111";
   ctx.save();
   ctx.lineWidth = Math.max(2, frame.width / 350);
-  ctx.strokeStyle = "#111111";
-  ctx.fillStyle = "#ffffff";
+  ctx.strokeStyle = borderColor;
+  ctx.fillStyle = backgroundColor;
 
   if (box.type === "narration") {
     ctx.beginPath();
@@ -62,28 +117,70 @@ function drawTextBox(
     ctx.fill();
     ctx.stroke();
     if (box.tailDirection !== "none") {
-      const tailX = box.tailDirection === "left" ? x + width * 0.22 : x + width * 0.78;
-      const tailY = box.tailDirection === "down" ? y + height + height * 0.18 : y + height;
+      const tailSize = Math.min(width, height) * 0.2;
       ctx.beginPath();
-      ctx.moveTo(tailX - width * 0.06, y + height - 2);
-      ctx.lineTo(tailX, tailY);
-      ctx.lineTo(tailX + width * 0.06, y + height - 2);
+      if (box.tailDirection === "left") {
+        ctx.moveTo(x + 2, y + height * 0.38);
+        ctx.lineTo(x - tailSize, y + height * 0.56);
+        ctx.lineTo(x + 2, y + height * 0.68);
+      } else if (box.tailDirection === "right") {
+        ctx.moveTo(x + width - 2, y + height * 0.38);
+        ctx.lineTo(x + width + tailSize, y + height * 0.56);
+        ctx.lineTo(x + width - 2, y + height * 0.68);
+      } else if (box.tailDirection === "up") {
+        ctx.moveTo(x + width * 0.38, y + 2);
+        ctx.lineTo(x + width * 0.55, y - tailSize);
+        ctx.lineTo(x + width * 0.68, y + 2);
+      } else {
+        ctx.moveTo(x + width * 0.38, y + height - 2);
+        ctx.lineTo(x + width * 0.55, y + height + tailSize);
+        ctx.lineTo(x + width * 0.68, y + height - 2);
+      }
+      ctx.closePath();
       ctx.fill();
       ctx.stroke();
     }
   }
 
   ctx.font = `${box.type === "sfx" ? "700" : "500"} ${fontSize}px "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`;
-  ctx.fillStyle = "#111111";
+  ctx.fillStyle = textColor;
   ctx.textBaseline = "top";
   ctx.textAlign = box.align;
   const padding = Math.max(8, width * 0.08);
-  const lines = wrapText(ctx, box.text, Math.max(10, width - padding * 2));
+  const lines = wrapTextWithLimit(ctx, box.text, Math.max(10, width - padding * 2), box.charactersPerLine);
   const lineHeight = fontSize * 1.35;
+  if (box.writingMode === "vertical") {
+    const columns = verticalTextColumns(box.text, Math.floor((height - padding * 2) / lineHeight), box.verticalColumns);
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    let columnX = x + width - padding - fontSize / 2;
+    for (const column of columns) {
+      let characterY = y + padding + lineHeight / 2;
+      for (const character of column) {
+        if (box.type === "sfx") {
+          ctx.strokeStyle = borderColor;
+          ctx.lineWidth = Math.max(2, fontSize * 0.12);
+          ctx.lineJoin = "round";
+          ctx.strokeText(character, columnX, characterY, fontSize * 1.4);
+        }
+        ctx.fillText(character, columnX, characterY, fontSize * 1.4);
+        characterY += lineHeight;
+      }
+      columnX -= lineHeight;
+    }
+    ctx.restore();
+    return;
+  }
   const startX = box.align === "left" ? x + padding : box.align === "right" ? x + width - padding : x + width / 2;
   const textHeight = lines.length * lineHeight;
   let lineY = y + Math.max(padding, (height - textHeight) / 2);
   for (const line of lines) {
+    if (box.type === "sfx") {
+      ctx.strokeStyle = borderColor;
+      ctx.lineWidth = Math.max(2, fontSize * 0.12);
+      ctx.lineJoin = "round";
+      ctx.strokeText(line, startX, lineY, width - padding * 2);
+    }
     ctx.fillText(line, startX, lineY, width - padding * 2);
     lineY += lineHeight;
   }

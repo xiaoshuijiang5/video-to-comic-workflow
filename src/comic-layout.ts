@@ -66,6 +66,12 @@ function uid(prefix: string) {
   return `${prefix}-${crypto.randomUUID()}`;
 }
 
+export function defaultTextBoxColors(type: ComicTextBox["type"]) {
+  return type === "sfx"
+    ? { backgroundColor: "#ffffff", borderColor: "#ffffff", textColor: "#111111" }
+    : { backgroundColor: "#ffffff", borderColor: "#111111", textColor: "#111111" };
+}
+
 export function readingOrder<T extends Rect>(items: T[], direction: ReadingDirection): T[] {
   return [...items].sort((a, b) => {
     const rowDelta = a.y - b.y;
@@ -89,6 +95,10 @@ function textBox(type: ComicTextBox["type"], text: string, index: number): Comic
     align: narration ? "left" : "center",
     tailDirection: narration ? "none" : index % 2 ? "right" : "left",
     order: index + 1,
+    ...defaultTextBoxColors(type),
+    writingMode: "horizontal",
+    charactersPerLine: 0,
+    verticalColumns: 0,
   };
 }
 
@@ -174,6 +184,15 @@ export function ensureComicLayout(storyboard: Storyboard): ComicLayout {
       item.crop.focusX ??= 0;
       item.crop.focusY ??= 0;
       item.textBoxes ||= [];
+      item.textBoxes.forEach((box) => {
+        const colors = defaultTextBoxColors(box.type);
+        box.backgroundColor ||= colors.backgroundColor;
+        box.borderColor ||= colors.borderColor;
+        box.textColor ||= colors.textColor;
+        box.writingMode ||= "horizontal";
+        box.charactersPerLine ??= 0;
+        box.verticalColumns ??= 0;
+      });
     });
   });
   return layout;

@@ -86,6 +86,9 @@ function defaultSourceInput(): StoryboardInput {
     panelCountMode: "fixed",
     artStyle: "电影感国漫，细腻线稿，克制配色，戏剧性光影",
     aspectRatio: "landscape",
+    imageSizePreset: "1k",
+    imageWidth: 1024,
+    imageHeight: 640,
   };
 }
 
@@ -210,13 +213,39 @@ const embeddingReady = computed(
   () => !embedding.value.enabled || Boolean(embedding.value.baseUrl && embedding.value.apiKey && embedding.value.model),
 );
 const imageSize = computed(() => {
-  const sizes: Record<AspectRatio, string> = {
-    square: "1024x1024",
-    landscape: "1536x1024",
-    portrait: "1024x1536",
+  if (sourceInput.value.imageSizePreset === "custom") {
+    return `${Math.round(sourceInput.value.imageWidth || 0)}x${Math.round(sourceInput.value.imageHeight || 0)}`;
+  }
+  const sizes: Record<"1k" | "2k", Record<AspectRatio, string>> = {
+    "1k": {
+      square: "1024x1024",
+      landscape: "1024x640",
+      portrait: "640x1024",
+    },
+    "2k": {
+      square: "2048x2048",
+      landscape: "2048x1280",
+      portrait: "1280x2048",
+    },
   };
-  return sizes[sourceInput.value.aspectRatio];
+  return sizes[sourceInput.value.imageSizePreset === "2k" ? "2k" : "1k"][sourceInput.value.aspectRatio];
 });
+const imageSizeError = computed(() => {
+  const [width, height] = imageSize.value.split("x").map(Number);
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return "请输入有效的宽高";
+  if (width % 16 || height % 16) return "宽高必须是 16 的倍数";
+  if (Math.max(width, height) > 3_840) return "最长边不能超过 3840 px";
+  if (Math.max(width, height) / Math.min(width, height) > 3) return "宽高比不能超过 3:1";
+  const pixels = width * height;
+  if (pixels < 655_360 || pixels > 8_294_400) return "总像素需在 655,360～8,294,400 之间";
+  return "";
+});
+
+function requireImageSize() {
+  if (!imageSizeError.value) return true;
+  showNotice("error", imageSizeError.value);
+  return false;
+}
 
 let projectSaveTimer: number | undefined;
 let contextIndexTimer: number | undefined;
@@ -1011,7 +1040,7 @@ function panelReferenceImages(panel: StoryboardPanel) {
 }
 
 async function generatePanel(panel: StoryboardPanel) {
-  if (!requireGateway() || panel.imageStatus === "generating") return;
+  if (!requireGateway() || !requireImageSize() || panel.imageStatus === "generating") return;
   panel.imageStatus = "generating";
   panel.imageError = "";
   try {
@@ -1031,7 +1060,7 @@ async function generatePanel(panel: StoryboardPanel) {
 }
 
 async function handleGenerateAll() {
-  if (!storyboard.value || !requireGateway()) return;
+  if (!storyboard.value || !requireGateway() || !requireImageSize()) return;
   const queue = storyboard.value.panels.filter((panel) => panel.imageStatus !== "done");
   if (!queue.length) {
     showNotice("success", "全部分镜已经生成");
@@ -1380,7 +1409,7 @@ function removeReferenceImage(character: Character, referenceId: string) {
 }
 
 async function generateCharacterReference(character: Character) {
-  if (!requireGateway() || character.referenceStatus === "generating") return;
+  if (!requireGateway() || !requireImageSize() || character.referenceStatus === "generating") return;
   if (!character.name.trim() || !character.description.trim()) {
     showNotice("error", "请先填写角色名称和固定外观");
     return;
@@ -1401,7 +1430,7 @@ async function generateCharacterReference(character: Character) {
     const result = await createPanelImage(
       gateway.value,
       prompt,
-      "1536x1024",
+      imageSize.value,
       artQuality.value,
       character.referenceImages.map((reference) => reference.imageUrl).filter(Boolean),
     );
@@ -1894,15 +1923,33 @@ onMounted(async () => {
                 <span>画面比例</span>
                 <div class="ratio-options">
                   <button :class="{ selected: sourceInput.aspectRatio === 'landscape' }" @click="sourceInput.aspectRatio = 'landscape'">
-                    <i class="ratio-shape landscape"></i><b>横版</b><small>1536×1024</small>
+                    <i class="ratio-shape landscape"></i><b>横版</b><small>横向构图</small>
                   </button>
                   <button :class="{ selected: sourceInput.aspectRatio === 'portrait' }" @click="sourceInput.aspectRatio = 'portrait'">
-                    <i class="ratio-shape portrait"></i><b>竖版</b><small>1024×1536</small>
+                    <i class="ratio-shape portrait"></i><b>竖版</b><small>纵向构图</small>
                   </button>
                   <button :class="{ selected: sourceInput.aspectRatio === 'square' }" @click="sourceInput.aspectRatio = 'square'">
-                    <i class="ratio-shape square"></i><b>方形</b><small>1024×1024</small>
+                    <i class="ratio-shape square"></i><b>方形</b><small>1:1 构图</small>
                   </button>
                 </div>
+              </div>
+
+              <div class="field">
+                <span>输出尺寸</span>
+                <div class="segmented-control resolution-options">
+                  <button :class="{ selected: (sourceInput.imageSizePreset || '1k') === '1k' }" @click="sourceInput.imageSizePreset = '1k'">1K 省钱</button>
+                  <button :class="{ selected: sourceInput.imageSizePreset === '2k' }" @click="sourceInput.imageSizePreset = '2k'">2K</button>
+                  <button :class="{ selected: sourceInput.imageSizePreset === 'custom' }" @click="sourceInput.imageSizePreset = 'custom'">自定义</button>
+                </div>
+                <div v-if="sourceInput.imageSizePreset === 'custom'" class="custom-size-inputs">
+                  <label><span>宽</span><input v-model.number="sourceInput.imageWidth" type="number" min="16" max="3840" step="16" /></label>
+                  <X :size="14" />
+                  <label><span>高</span><input v-model.number="sourceInput.imageHeight" type="number" min="16" max="3840" step="16" /></label>
+                </div>
+                <div class="submitted-image-size" :class="{ invalid: imageSizeError }">
+                  <span>实际请求</span><b>{{ imageSize.replace('x', ' × ') }}</b>
+                </div>
+                <small v-if="imageSizeError" class="field-error">{{ imageSizeError }}</small>
               </div>
 
               <div class="gateway-summary" :class="{ ready: gatewayReady }">

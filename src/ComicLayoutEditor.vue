@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
   ArrowLeft,
   ChevronRight,
@@ -10,8 +10,10 @@ import {
   Move,
   Plus,
   RefreshCw,
+  Redo2,
   Trash2,
   Type,
+  Undo2,
   X,
 } from "@lucide/vue";
 import {
@@ -20,12 +22,13 @@ import {
   applyPageTemplate,
   clampPlacement,
   createPage,
+  defaultTextBoxColors,
   ensureComicLayout,
   rectsOverlap,
   setPagePreset,
   syncPageText,
 } from "./comic-layout";
-import { exportPagePngZip, exportPdf, exportWebtoon, inspectExport } from "./comic-renderer";
+import { exportPagePngZip, exportPdf, exportWebtoon, inspectExport, verticalTextColumns } from "./comic-renderer";
 import { resolveImageAsset } from "./api";
 import type { ComicTextBox, PagePreset, PanelPlacement, Storyboard } from "./types";
 
@@ -42,6 +45,11 @@ const cropMode = ref(false);
 const exporting = ref(false);
 const exportOpen = ref(false);
 const pageCanvas = ref<HTMLElement | null>(null);
+const layoutHistory = ref<string[]>([]);
+const historyIndex = ref(-1);
+const historyPending = ref(false);
+let historyTimer: number | undefined;
+let restoringHistory = false;
 
 const layout = computed(() => ensureComicLayout(props.storyboard));
 const selectedPage = computed(() => layout.value.pages.find((page) => page.id === selectedPageId.value) || layout.value.pages[0]);
@@ -50,6 +58,80 @@ const selectedText = computed(() => selectedPlacement.value?.textBoxes.find((ite
 const panelMap = computed(() => new Map(props.storyboard.panels.map((panel) => [panel.id, panel])));
 const templateOptions = Object.entries(PAGE_TEMPLATES);
 const presetOptions = Object.entries(PAGE_PRESETS);
+const canUndo = computed(() => historyIndex.value > 0 || historyPending.value);
+const canRedo = computed(() => !historyPending.value && historyIndex.value < layoutHistory.value.length - 1);
+
+function serializeLayout() {
+  return JSON.stringify(layout.value);
+}
+
+function commitLayoutHistory() {
+  window.clearTimeout(historyTimer);
+  historyPending.value = false;
+  if (restoringHistory) return;
+  const snapshot = serializeLayout();
+  if (layoutHistory.value[historyIndex.value] === snapshot) return;
+  layoutHistory.value = layoutHistory.value.slice(0, historyIndex.value + 1);
+  layoutHistory.value.push(snapshot);
+  if (layoutHistory.value.length > 60) layoutHistory.value.shift();
+  historyIndex.value = layoutHistory.value.length - 1;
+}
+
+function resetLayoutHistory() {
+  window.clearTimeout(historyTimer);
+  historyPending.value = false;
+  layoutHistory.value = [serializeLayout()];
+  historyIndex.value = 0;
+}
+
+function scheduleLayoutHistory() {
+  if (restoringHistory) return;
+  historyPending.value = true;
+  window.clearTimeout(historyTimer);
+  historyTimer = window.setTimeout(commitLayoutHistory, 220);
+}
+
+async function restoreLayoutHistory(index: number) {
+  const snapshot = layoutHistory.value[index];
+  if (!snapshot) return;
+  window.clearTimeout(historyTimer);
+  historyPending.value = false;
+  restoringHistory = true;
+  props.storyboard.comicLayout = JSON.parse(snapshot);
+  historyIndex.value = index;
+  await nextTick();
+  restoringHistory = false;
+  repairSelection();
+}
+
+function undoLayout() {
+  commitLayoutHistory();
+  if (historyIndex.value > 0) void restoreLayoutHistory(historyIndex.value - 1);
+}
+
+function redoLayout() {
+  if (canRedo.value) void restoreLayoutHistory(historyIndex.value + 1);
+}
+
+function handleHistoryShortcut(event: KeyboardEvent) {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+  const target = event.target as HTMLElement | null;
+  const editingText = target?.isContentEditable
+    || target?.tagName === "TEXTAREA"
+    || (target?.tagName === "INPUT" && !["range", "color"].includes((target as HTMLInputElement).type));
+  if (editingText) return;
+  const key = event.key.toLowerCase();
+  if (key === "z" && event.shiftKey) {
+    event.preventDefault();
+    redoLayout();
+  } else if (key === "z") {
+    event.preventDefault();
+    undoLayout();
+  } else if (key === "y") {
+    event.preventDefault();
+    redoLayout();
+  }
+}
 
 function selectFirst() {
   const firstPage = layout.value.pages[0];
@@ -58,7 +140,25 @@ function selectFirst() {
   selectedTextId.value = "";
 }
 
-watch(() => props.storyboard, selectFirst, { immediate: true });
+function repairSelection() {
+  const page = layout.value.pages.find((item) => item.id === selectedPageId.value) || layout.value.pages[0];
+  selectedPageId.value = page?.id || "";
+  const placement = page?.placements.find((item) => item.id === selectedPlacementId.value) || page?.placements[0];
+  selectedPlacementId.value = placement?.id || "";
+  if (!placement?.textBoxes.some((box) => box.id === selectedTextId.value)) selectedTextId.value = "";
+}
+
+watch(() => props.storyboard, () => {
+  selectFirst();
+  void nextTick(resetLayoutHistory);
+}, { immediate: true });
+watch(() => props.storyboard.comicLayout, scheduleLayoutHistory, { deep: true });
+
+onMounted(() => window.addEventListener("keydown", handleHistoryShortcut));
+onBeforeUnmount(() => {
+  window.clearTimeout(historyTimer);
+  window.removeEventListener("keydown", handleHistoryShortcut);
+});
 
 function panelFor(item: PanelPlacement) {
   return panelMap.value.get(item.panelId);
@@ -132,6 +232,10 @@ function addText() {
     align: "center",
     tailDirection: "left",
     order: item.textBoxes.length + 1,
+    ...defaultTextBoxColors("dialogue"),
+    writingMode: "horizontal",
+    charactersPerLine: 0,
+    verticalColumns: 0,
   };
   item.textBoxes.push(box);
   selectedTextId.value = box.id;
@@ -142,6 +246,37 @@ function removeText() {
   if (!item || !selectedText.value) return;
   item.textBoxes = item.textBoxes.filter((box) => box.id !== selectedText.value?.id);
   selectedTextId.value = "";
+}
+
+function clampSelectedTextSize() {
+  const box = selectedText.value;
+  if (!box) return;
+  box.width = Math.max(0.15, Math.min(0.95, Number(box.width) || 0.15));
+  box.height = Math.max(0.1, Math.min(0.9, Number(box.height) || 0.1));
+  box.x = Math.max(0, Math.min(1 - box.width, box.x));
+  box.y = Math.max(0, Math.min(1 - box.height, box.y));
+}
+
+function setTextBoxPercent(axis: "width" | "height", event: Event) {
+  const box = selectedText.value;
+  if (!box) return;
+  box[axis] = Number((event.target as HTMLInputElement).value) / 100;
+  clampSelectedTextSize();
+}
+
+function previewText(box: ComicTextBox) {
+  if (box.writingMode === "vertical" && box.verticalColumns) {
+    return verticalTextColumns(box.text, Number.MAX_SAFE_INTEGER, box.verticalColumns).join("\n");
+  }
+  const limit = Math.max(0, Math.floor(box.charactersPerLine || 0));
+  if (!limit) return box.text;
+  return box.text.split("\n").flatMap((paragraph) => {
+    const characters = [...paragraph];
+    if (!characters.length) return [""];
+    const lines: string[] = [];
+    for (let index = 0; index < characters.length; index += limit) lines.push(characters.slice(index, index + limit).join(""));
+    return lines;
+  }).join("\n");
 }
 
 function dragStart(event: DragEvent, item: PanelPlacement) {
@@ -206,9 +341,10 @@ function startCrop(event: PointerEvent, item: PanelPlacement) {
   window.addEventListener("pointerup", stop);
 }
 
-function startTextDrag(event: PointerEvent, box: ComicTextBox) {
+function startTextDrag(event: PointerEvent, box: ComicTextBox, placement: PanelPlacement) {
   event.preventDefault();
   event.stopPropagation();
+  selectedPlacementId.value = placement.id;
   selectedTextId.value = box.id;
   const startX = event.clientX;
   const startY = event.clientY;
@@ -266,6 +402,8 @@ nextTick(selectFirst);
         <p>{{ layout.pages.length }} 页 · {{ layout.readingDirection === "rtl" ? "右到左" : "左到右" }} · {{ layout.dpi }} DPI</p>
       </div>
       <div class="toolbar-actions">
+        <button class="icon-button bordered" title="撤回 (Ctrl+Z)" :disabled="!canUndo" @click="undoLayout"><Undo2 :size="16" /></button>
+        <button class="icon-button bordered" title="前进 (Ctrl+Shift+Z / Ctrl+Y)" :disabled="!canRedo" @click="redoLayout"><Redo2 :size="16" /></button>
         <button class="icon-button bordered" title="重新分页" @click="rebuildLayout"><RefreshCw :size="16" /></button>
         <button class="primary-button" :disabled="exporting" @click="exportOpen = true">
           <LoaderCircle v-if="exporting" class="spin" :size="16" /><Download v-else :size="16" />导出成品
@@ -314,10 +452,10 @@ nextTick(selectFirst);
                 v-for="box in item.textBoxes"
                 :key="box.id"
                 class="comic-text-box"
-                :class="[box.type, { selected: box.id === selectedTextId }]"
-                :style="{ left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.width * 100}%`, height: `${box.height * 100}%`, fontSize: `${Math.max(9, box.fontSize / 2.5)}px`, textAlign: box.align }"
-                @pointerdown="startTextDrag($event, box)"
-              >{{ box.text }}</button>
+                :class="[box.type, `tail-${box.tailDirection}`, { selected: box.id === selectedTextId }]"
+                :style="{ '--bubble-background': box.backgroundColor || '#ffffff', '--bubble-border': box.borderColor || '#111111', left: `${box.x * 100}%`, top: `${box.y * 100}%`, width: `${box.width * 100}%`, height: `${box.height * 100}%`, fontSize: `${Math.max(9, box.fontSize / 2.5)}px`, textAlign: box.align, color: box.textColor || '#111111', backgroundColor: box.type === 'sfx' ? 'transparent' : box.backgroundColor || '#ffffff', borderColor: box.type === 'sfx' ? 'transparent' : box.borderColor || '#111111', textShadow: box.type === 'sfx' ? `1px 1px 0 ${box.borderColor || '#ffffff'}, -1px -1px 0 ${box.borderColor || '#ffffff'}` : 'none', writingMode: box.writingMode === 'vertical' ? 'vertical-rl' : 'horizontal-tb', textOrientation: box.writingMode === 'vertical' ? 'upright' : 'mixed' }"
+                @pointerdown="startTextDrag($event, box, item)"
+              >{{ previewText(box) }}</button>
               <span class="frame-grip" title="拖动调整画格大小" @pointerdown="startResize($event, item)"><Grip :size="13" /></span>
             </article>
           </div>
@@ -347,11 +485,23 @@ nextTick(selectFirst);
               <label class="field"><span>字号</span><input v-model.number="selectedText.fontSize" type="number" min="16" max="72" /></label>
               <label class="field"><span>对齐</span><select v-model="selectedText.align"><option value="left">左</option><option value="center">居中</option><option value="right">右</option></select></label>
             </div>
-            <div class="two-fields">
-              <label class="field"><span>宽度</span><input v-model.number="selectedText.width" type="range" min="0.15" max="0.9" step="0.01" /></label>
-              <label class="field"><span>高度</span><input v-model.number="selectedText.height" type="range" min="0.1" max="0.8" step="0.01" /></label>
+            <div class="two-fields bubble-size-fields">
+              <label class="field"><span>气泡宽度</span><span class="range-with-value"><input v-model.number="selectedText.width" type="range" min="0.15" max="0.95" step="0.01" @input="clampSelectedTextSize" /><input :value="Math.round(selectedText.width * 100)" type="number" min="15" max="95" step="1" aria-label="气泡宽度百分比" @input="setTextBoxPercent('width', $event)" /><i>%</i></span></label>
+              <label class="field"><span>气泡高度</span><span class="range-with-value"><input v-model.number="selectedText.height" type="range" min="0.1" max="0.9" step="0.01" @input="clampSelectedTextSize" /><input :value="Math.round(selectedText.height * 100)" type="number" min="10" max="90" step="1" aria-label="气泡高度百分比" @input="setTextBoxPercent('height', $event)" /><i>%</i></span></label>
             </div>
-            <label class="field"><span>尾巴方向</span><select v-model="selectedText.tailDirection"><option value="none">无</option><option value="left">左</option><option value="right">右</option><option value="down">下</option></select></label>
+            <div class="text-color-fields">
+              <label :class="{ disabled: selectedText.type === 'sfx' }"><span>背景色</span><input v-model="selectedText.backgroundColor" type="color" :disabled="selectedText.type === 'sfx'" title="气泡背景色" /></label>
+              <label><span>边框色</span><input v-model="selectedText.borderColor" type="color" title="气泡边框或拟声词描边色" /></label>
+              <label><span>文字色</span><input v-model="selectedText.textColor" type="color" title="文字颜色" /></label>
+            </div>
+            <div class="two-fields">
+              <label class="field"><span>文字方向</span><select v-model="selectedText.writingMode"><option value="horizontal">横排</option><option value="vertical">竖排</option></select></label>
+              <label class="field"><span>气泡方向</span><select v-model="selectedText.tailDirection" :disabled="selectedText.type === 'sfx' || selectedText.type === 'narration'"><option value="none">无尾巴</option><option value="left">朝左</option><option value="right">朝右</option><option value="up">朝上</option><option value="down">朝下</option></select></label>
+            </div>
+            <div class="two-fields">
+              <label v-if="selectedText.writingMode !== 'vertical'" class="field"><span>每行字数</span><select v-model.number="selectedText.charactersPerLine"><option :value="0">自动换行</option><option v-for="count in 16" :key="count" :value="count + 1">每行 {{ count + 1 }} 字</option></select></label>
+              <label v-else class="field"><span>竖排列数</span><select v-model.number="selectedText.verticalColumns"><option :value="0">自动列数</option><option v-for="count in 10" :key="count" :value="count">{{ count }} 列</option></select></label>
+            </div>
             <button class="danger-button inspector-delete-text" @click="removeText"><Trash2 :size="15" />删除文字元素</button>
           </template>
         </template>

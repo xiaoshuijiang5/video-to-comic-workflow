@@ -24,6 +24,9 @@ export type StoryboardInput = {
   panelCountMode?: "fixed" | "auto";
   artStyle: string;
   aspectRatio: AspectRatio;
+  imageSizePreset?: "1k" | "2k" | "custom";
+  imageWidth?: number;
+  imageHeight?: number;
 };
 
 export type Character = {
@@ -152,8 +155,14 @@ export type ComicTextBox = {
   height: number;
   fontSize: number;
   align: TextAlign;
-  tailDirection: "none" | "left" | "right" | "down";
+  tailDirection: "none" | "left" | "right" | "up" | "down";
   order: number;
+  backgroundColor?: string;
+  borderColor?: string;
+  textColor?: string;
+  writingMode?: "horizontal" | "vertical";
+  charactersPerLine?: number;
+  verticalColumns?: number;
 };
 
 export type PanelPlacement = {

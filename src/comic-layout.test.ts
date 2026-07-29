@@ -7,7 +7,7 @@ import {
   readingOrder,
   rectsOverlap,
 } from "./comic-layout";
-import { inspectExport } from "./comic-renderer";
+import { inspectExport, verticalTextColumns } from "./comic-renderer";
 import type { Storyboard, StoryboardPanel } from "./types";
 
 function panel(order: number): StoryboardPanel {
@@ -70,6 +70,36 @@ describe("comic layout", () => {
     delete (placement as Partial<typeof placement>).textBoxes;
     expect(ensureComicLayout(value).pages[0].placements[0].crop.zoom).toBe(1);
     expect(ensureComicLayout(value).pages[0].placements[0].textBoxes).toEqual([]);
+  });
+
+  it("adds default colors to legacy text boxes", () => {
+    const value = storyboard(1);
+    value.comicLayout = createDefaultComicLayout(value);
+    const textBox = value.comicLayout.pages[0].placements[0].textBoxes[0];
+    delete textBox.backgroundColor;
+    delete textBox.borderColor;
+    delete textBox.textColor;
+    delete textBox.writingMode;
+    delete textBox.charactersPerLine;
+    delete textBox.verticalColumns;
+
+    ensureComicLayout(value);
+    expect(textBox.backgroundColor).toBe("#ffffff");
+    expect(textBox.borderColor).toBe("#111111");
+    expect(textBox.textColor).toBe("#111111");
+    expect(textBox.writingMode).toBe("horizontal");
+    expect(textBox.charactersPerLine).toBe(0);
+    expect(textBox.verticalColumns).toBe(0);
+  });
+
+  it("lays vertical text out in right-to-left columns", () => {
+    expect(verticalTextColumns("天地玄黄宇宙洪荒", 4)).toEqual(["天地玄黄", "宇宙洪荒"]);
+    expect(verticalTextColumns("甲乙\n丙丁", 4)).toEqual(["甲乙", "丙丁"]);
+  });
+
+  it("limits vertical text to the selected number of columns", () => {
+    expect(verticalTextColumns("天地玄黄宇宙洪荒", 20, 2)).toEqual(["天地玄黄", "宇宙洪荒"]);
+    expect(verticalTextColumns("天地玄黄宇宙洪荒", 20, 3)).toEqual(["天地玄", "黄宇宙", "洪荒"]);
   });
 
   it("detects overlapping frames", () => {
